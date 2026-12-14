@@ -108,6 +108,11 @@ pub struct SimBehavior {
     /// route (CODEX-BJ), where the per-tag symbolic request was rejected
     /// universally while plain reads and bulk discovery both succeeded.
     pub reject_get_attribute_list: bool,
+    /// When true, an Unconnected Send without a route path is refused with
+    /// `0xD2` status `0x01`, as a CompactLogix 5380 does when no CPU slot is
+    /// routed; unwrapped (direct) requests are still served. Exercises the
+    /// client's direct SendRRData fallback.
+    pub reject_unrouted_unconnected_send: bool,
 }
 
 struct SimRuntimeBehavior {
@@ -438,7 +443,13 @@ async fn handle_connection(
                     continue;
                 }
 
-                let cip_response = build_cip_response(&payload, &tags, &behavior);
+                let cip_response = if behavior.config.reject_unrouted_unconnected_send
+                    && is_unrouted_unconnected_send(&payload)
+                {
+                    vec![0xD2, 0x00, CIP_STATUS_CONNECTION_FAILURE, 0x00]
+                } else {
+                    build_cip_response(&payload, &tags, &behavior)
+                };
                 let response_context = if behavior
                     .config
                     .corrupt_sender_context_after
@@ -627,32 +638,7 @@ fn build_read_response_from_cip_request(
 }
 
 fn extract_cip_service(payload: &[u8]) -> Option<u8> {
-    if payload.len() < 8 {
-        return None;
-    }
-
-    let item_count = u16::from_le_bytes([payload[6], payload[7]]);
-    let mut pos = 8;
-    for _ in 0..item_count {
-        if pos + 4 > payload.len() {
-            return None;
-        }
-        let item_type = u16::from_le_bytes([payload[pos], payload[pos + 1]]);
-        let item_len = u16::from_le_bytes([payload[pos + 2], payload[pos + 3]]) as usize;
-        pos += 4;
-        if pos + item_len > payload.len() {
-            return None;
-        }
-        if item_type == 0x00B2 {
-            let ucmm = &payload[pos..pos + item_len];
-            if ucmm.len() < 11 {
-                return None;
-            }
-            return Some(ucmm[10]);
-        }
-        pos += item_len;
-    }
-    None
+    extract_cip_request(payload).first().copied()
 }
 
 fn handle_write(
@@ -1262,35 +1248,65 @@ fn build_multiple_service_response(
     response
 }
 
-fn extract_cip_request(payload: &[u8]) -> Vec<u8> {
+/// The unconnected data item (`0x00B2`) of a SendRRData payload.
+fn unconnected_data_item(payload: &[u8]) -> Option<&[u8]> {
     if payload.len() < 8 {
-        return Vec::new();
+        return None;
     }
     let item_count = u16::from_le_bytes([payload[6], payload[7]]);
     let mut pos = 8;
     for _ in 0..item_count {
         if pos + 4 > payload.len() {
-            break;
+            return None;
         }
         let item_type = u16::from_le_bytes([payload[pos], payload[pos + 1]]);
         let item_len = u16::from_le_bytes([payload[pos + 2], payload[pos + 3]]) as usize;
         pos += 4;
         if pos + item_len > payload.len() {
-            break;
+            return None;
         }
         if item_type == 0x00B2 {
-            let ucmm = &payload[pos..pos + item_len];
-            if ucmm.len() < 10 {
-                return Vec::new();
-            }
-            let msg_len = u16::from_le_bytes([ucmm[8], ucmm[9]]) as usize;
-            let start = 10;
-            let end = usize::min(start + msg_len, ucmm.len());
-            return ucmm[start..end].to_vec();
+            return Some(&payload[pos..pos + item_len]);
         }
         pos += item_len;
     }
-    Vec::new()
+    None
+}
+
+/// Unconnected Send (`0x52`) addressed to the Connection Manager (class 6, instance 1).
+fn is_unconnected_send(item: &[u8]) -> bool {
+    item.len() >= 10 && item[..6] == [0x52, 0x02, 0x20, 0x06, 0x24, 0x01]
+}
+
+/// Embedded request of an Unconnected Send, and whether it carries a route path.
+fn unconnected_send_parts(item: &[u8]) -> Option<(&[u8], bool)> {
+    if !is_unconnected_send(item) {
+        return None;
+    }
+    let msg_len = u16::from_le_bytes([item[8], item[9]]) as usize;
+    let end = usize::min(10 + msg_len, item.len());
+    let route_size_at = 10 + msg_len + (msg_len % 2);
+    let has_route = item.get(route_size_at).copied().unwrap_or(0) > 0;
+    Some((&item[10..end], has_route))
+}
+
+/// True when the request is an Unconnected Send without a route path.
+fn is_unrouted_unconnected_send(payload: &[u8]) -> bool {
+    unconnected_data_item(payload)
+        .and_then(unconnected_send_parts)
+        .is_some_and(|(_, has_route)| !has_route)
+}
+
+/// The CIP request a SendRRData payload carries: embedded in an Unconnected
+/// Send, or sent directly (the client's no-route fallback).
+fn extract_cip_request(payload: &[u8]) -> Vec<u8> {
+    match unconnected_data_item(payload) {
+        Some(item) => match unconnected_send_parts(item) {
+            Some((embedded, _)) => embedded.to_vec(),
+            None => item.to_vec(),
+        },
+        None => Vec::new(),
+    }
 }
 
 fn build_value_response(

@@ -19,6 +19,10 @@
 //! | `BENCH_LARGE_UDT` | `read_tag` of a structure larger than one reply | `MyLargeUdt` |
 //! | `BENCH_BATCH` | `execute_batch` reads, comma-separated | `A[0],B[1],C[2]` |
 //!
+//! `BENCH_NO_ROUTE=1` connects without a route path (as `EipClient::connect`
+//! does). `BENCH_VERIFY_RANGE=name:start:count` first compares
+//! `read_array_range` with element-by-element `read_tag` reads of the same range.
+//!
 //! Cold calls run right after `refresh_schema()`, which clears the array-kind
 //! cache, so they pay any type probe; warm calls reuse it.
 //!
@@ -223,6 +227,16 @@ impl Bench {
     }
 }
 
+/// Parses `name:start:count`, splitting from the right because program-scoped
+/// names contain ':' themselves.
+fn parse_range(spec: &str) -> Result<(String, u32, u32), BoxError> {
+    let parts: Vec<&str> = spec.rsplitn(3, ':').collect();
+    let [count, start, name] = parts.as_slice() else {
+        return Err(format!("range '{spec}' is not name:start:count").into());
+    };
+    Ok((name.to_string(), start.parse()?, count.parse()?))
+}
+
 fn env_or(name: &str, default: &str) -> String {
     env::var(name).unwrap_or_else(|_| default.to_string())
 }
@@ -246,8 +260,40 @@ async fn main() -> Result<(), BoxError> {
         pending: Vec::new(),
         send_rr_frames: Arc::clone(&frames),
     };
-    let client =
-        EipClient::connect_with_stream(stream, Some(RoutePath::new().add_slot(slot))).await?;
+    let route = if env::var("BENCH_NO_ROUTE").is_ok() {
+        None
+    } else {
+        Some(RoutePath::new().add_slot(slot))
+    };
+    let mut client = EipClient::connect_with_stream(stream, route).await?;
+
+    if let Ok(spec) = env::var("BENCH_VERIFY_RANGE") {
+        let (name, start, count) = parse_range(&spec)?;
+        let range = client.read_array_range(&name, start, count).await?;
+        let mut differences = 0;
+        for (offset, value) in range.iter().enumerate() {
+            let element = client
+                .read_tag(&format!("{name}[{}]", start + offset as u32))
+                .await?;
+            if &element != value {
+                differences += 1;
+                println!(
+                    "  {name}[{}]: range {value:?}, element {element:?}",
+                    start + offset as u32
+                );
+            }
+        }
+        let distinct = range
+            .iter()
+            .map(|value| format!("{value:?}"))
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        println!(
+            "verify {spec}: {} values, {differences} differ from element reads, {distinct} distinct values",
+            range.len()
+        );
+        tokio::time::sleep(Duration::from_secs(env_number("BENCH_PAUSE_SECS", 20))).await;
+    }
 
     let mut bench = Bench {
         client,
@@ -273,12 +319,8 @@ async fn main() -> Result<(), BoxError> {
     }
     if let Ok(ranges) = env::var("BENCH_RANGE") {
         for spec in ranges.split(';').filter(|spec| !spec.is_empty()) {
-            // Split from the right: program-scoped names contain ':' themselves.
-            let parts: Vec<&str> = spec.rsplitn(3, ':').collect();
-            let [count, start, name] = parts.as_slice() else {
-                return Err(format!("BENCH_RANGE entry '{spec}' is not name:start:count").into());
-            };
-            let call = Call::Range(name.to_string(), start.parse()?, count.parse()?);
+            let (name, start, count) = parse_range(spec)?;
+            let call = Call::Range(name, start, count);
             bench.measure("array_range", spec, call.clone(), true).await;
             bench.measure("array_range", spec, call, false).await;
         }

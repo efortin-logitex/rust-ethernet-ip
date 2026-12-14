@@ -45,9 +45,39 @@ warm match. Round-trip counts had zero spread (min = max) in every row, and no
 call failed.
 
 One unchanged round trip costs about 0.53 ms on this link. The whole-UDT row
-did not change in round trips; its "before" latency was taken during a burst of
-controller-side load (the first baseline run that day measured 2.30 / 3.67 ms
-for the same 4 round trips), so only its round-trip count is comparable.
+did not change in round trips. Its "before" latency is an outlier of unknown
+cause: an earlier baseline run on the same code that day measured
+2.30 / 3.67 ms for the same 4 round trips, so only its round-trip count is
+comparable.
+
+## Value Check
+
+`BENCH_VERIFY_RANGE` compares `read_array_range` with element-by-element
+`read_tag` reads. A 125-element REAL range starting at index 3 (two fragments)
+matched all 125 element reads on both builds. The array held only two distinct
+values at the time, so this check confirms alignment and count but discriminates
+weakly between neighbouring elements; the byte-exact simulator tests carry the
+position check.
+
+## Without a Route Path
+
+`EipClient::connect` sets no route. This controller then refuses each
+Unconnected Send with `0xD2` status `0x01`, and the client retries the request
+directly. Read Tag Fragmented replies share the `0xD2` service code, and the
+client skipped that retry for every `0x52` request, so fragmented reads failed
+without a route. The retry is now skipped only for a genuine fragment
+(status `0x06`), which also stops Partial Transfer fragments from counting as
+CIP failures in diagnostics. Read-only, 3 calls each, `BENCH_NO_ROUTE=1`:
+
+| Call | Before RTT / errors | After RTT / errors |
+|---|---|---|
+| `read_array_range` DINT, 20 elements | 8 / 0 | 2 / 0 |
+| `read_array_range` REAL, 125 elements from index 3 | 34 / 0 | 4 / 0 |
+| `read_tag` whole 1,308-byte UDT | 3 / **3 of 3 failed** | 8 / 0 |
+| `read_tag` scalar DINT | 2 / 0 | 2 / 0 |
+
+Every request costs two round trips without a route on this controller; set the
+route path to avoid that.
 
 ## Anomalies and Interpretation
 
@@ -65,4 +95,5 @@ Not applicable: read-only.
 ## Verdict
 
 PASS. Range reads now cost one round trip per 492 data bytes with no probe;
-other call shapes are unchanged in round trips and results.
+other call shapes are unchanged in round trips and results. Without a route
+path, fragmented reads (ranges and large structures) now succeed.

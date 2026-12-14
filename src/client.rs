@@ -1980,7 +1980,7 @@ impl EipClient {
         start_index: u32,
         element_count: u32,
     ) -> crate::error::Result<Vec<PlcValue>> {
-        let mut values = Vec::with_capacity(element_count as usize);
+        let mut values = Vec::new();
         let mut next_index = start_index;
         let mut remaining = element_count;
 
@@ -4122,10 +4122,15 @@ impl EipClient {
         };
 
         if let Ok(raw_cip_data) = self.extract_unconnected_data_item(&response_data) {
+            // A Read Tag Fragmented reply shares service code 0xD2 with an
+            // Unconnected Send failure, and a fragment legitimately carries
+            // Partial Transfer (0x06); only that status is a genuine fragment.
+            let is_fragment_reply = cip_request.first().copied() == Some(READ_TAG_FRAGMENTED)
+                && raw_cip_data.get(2).copied() == Some(CIP_STATUS_PARTIAL_TRANSFER);
             let use_direct_fallback = raw_cip_data.len() >= 3
                 && raw_cip_data[0] == 0xD2
                 && raw_cip_data[2] != 0x00
-                && cip_request.first().copied() != Some(READ_TAG_FRAGMENTED)
+                && !is_fragment_reply
                 && self.route_path_snapshot().is_none();
 
             if use_direct_fallback {
@@ -4147,7 +4152,7 @@ impl EipClient {
                 };
             }
 
-            if raw_cip_data.len() >= 3 && raw_cip_data[2] != 0x00 {
+            if raw_cip_data.len() >= 3 && raw_cip_data[2] != 0x00 && !is_fragment_reply {
                 self.diagnostic_counters
                     .record_cip_failure(diagnostic_operation);
             } else {

@@ -607,6 +607,37 @@ async fn simulated_plc_read_array_range_spans_fragments_from_offset_start() {
 }
 
 #[tokio::test]
+async fn simulated_plc_fragmented_reads_fall_back_without_route_path() {
+    // Without a route path a CompactLogix 5380 refuses the Unconnected Send with
+    // 0xD2 status 0x01, and the client retries the request directly. Read Tag
+    // Fragmented replies share the 0xD2 service code, so only a genuine fragment
+    // (status 0x00 or 0x06) may skip that fallback.
+    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
+        reject_unrouted_unconnected_send: true,
+        ..SimBehavior::default()
+    })
+    .await;
+    let addr = format!("{}", sim.address);
+
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    let values = client
+        .read_array_range("LARGE_REAL_ARRAY", 10, 150)
+        .await
+        .expect("range read without route path");
+    assert_eq!(values.len(), 150);
+    assert_eq!(values[149], PlcValue::Real(159.0 * 0.5));
+
+    let PlcValue::Udt(udt) = client
+        .read_tag("LARGE_UDT")
+        .await
+        .expect("large UDT read without route path")
+    else {
+        panic!("expected a UDT value");
+    };
+    assert_eq!(udt.data.len(), 2 + 1308);
+}
+
+#[tokio::test]
 async fn simulated_plc_get_tag_attributes_known_tag() {
     let sim = SimulatedPlc::start().await;
     let addr = format!("{}", sim.address);

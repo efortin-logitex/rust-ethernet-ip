@@ -19,6 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed Read Tag Fragmented requests sent without a route path. A controller
+  that refuses an unrouted Unconnected Send answers `0xD2` status `0x01`; the
+  direct SendRRData retry was skipped for every `0x52` request because its
+  reply shares the `0xD2` service code, so large structure reads failed without
+  a route. The retry is now skipped only for a genuine Partial Transfer
+  fragment, which also no longer counts as a CIP failure in diagnostics.
+
 - Fixed corrupted data from reads of tags larger than one reply (UDTs and
   custom STRINGs over about 490 bytes). Logix repeats the abbreviated type
   prefix in every Read Tag Fragmented (`0x52`) reply and counts the request
