@@ -79,6 +79,13 @@ CIP failures in diagnostics. Read-only, 3 calls each, `BENCH_NO_ROUTE=1`:
 Every request costs two round trips without a route on this controller; set the
 route path to avoid that.
 
+After review, a `0x52` request takes that retry only on status `0x01`; any
+other error status is the read's own error. Rechecked read-only on this
+controller with that change: the whole 1,308-byte UDT read without a route
+matched the routed read byte for byte, and a range read of an unknown tag
+returned the controller's own `0x04` (reply `D2 00 04 01 00 00` to the direct
+retry) as an error.
+
 ## Anomalies and Interpretation
 
 - The eight-element chunk size in the former `read_array_in_chunks` came from
