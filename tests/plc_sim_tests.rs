@@ -638,6 +638,22 @@ async fn simulated_plc_fragmented_reads_fall_back_without_route_path() {
 }
 
 #[tokio::test]
+async fn fragmented_read_error_without_route_is_sent_once() {
+    // This simulator accepts unrouted Unconnected Sends, so a 0xD2 reply with
+    // an error status is the read's own error, not a refused route.
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+
+    let before = sim.send_rr_count();
+    let error = client
+        .read_array_range("NO_SUCH_ARRAY", 0, 4)
+        .await
+        .expect_err("unknown array");
+    assert_eq!(sim.send_rr_count() - before, 1, "{error}");
+}
+
+#[tokio::test]
 async fn simulated_plc_get_tag_attributes_known_tag() {
     let sim = SimulatedPlc::start().await;
     let addr = format!("{}", sim.address);

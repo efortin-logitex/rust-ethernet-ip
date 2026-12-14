@@ -45,6 +45,9 @@ const READ_TAG_FRAGMENTED_REPLY: u8 = 0xD2;
 const WRITE_TAG_FRAGMENTED_REPLY: u8 = 0xD3;
 const CIP_STATUS_SUCCESS: u8 = 0x00;
 const CIP_STATUS_PARTIAL_TRANSFER: u8 = 0x06;
+/// General status a CompactLogix 5380 returns in a `0xD2` reply when it
+/// refuses an Unconnected Send without a route path.
+const CIP_STATUS_UNCONNECTED_SEND_REFUSED: u8 = 0x01;
 
 #[derive(Debug)]
 struct TagListPage {
@@ -4125,12 +4128,19 @@ impl EipClient {
             // A Read Tag Fragmented reply shares service code 0xD2 with an
             // Unconnected Send failure, and a fragment legitimately carries
             // Partial Transfer (0x06); only that status is a genuine fragment.
-            let is_fragment_reply = cip_request.first().copied() == Some(READ_TAG_FRAGMENTED)
+            let is_fragmented_read = cip_request.first().copied() == Some(READ_TAG_FRAGMENTED);
+            let is_fragment_reply = is_fragmented_read
                 && raw_cip_data.get(2).copied() == Some(CIP_STATUS_PARTIAL_TRANSFER);
+            // For a fragmented read, any other error status may be the read's
+            // own failure; only 0x01 (what a CompactLogix 5380 answers to an
+            // unrouted Unconnected Send) means the send itself was refused.
+            let refused_send = !is_fragmented_read
+                || raw_cip_data.get(2).copied() == Some(CIP_STATUS_UNCONNECTED_SEND_REFUSED);
             let use_direct_fallback = raw_cip_data.len() >= 3
                 && raw_cip_data[0] == 0xD2
                 && raw_cip_data[2] != 0x00
                 && !is_fragment_reply
+                && refused_send
                 && self.route_path_snapshot().is_none();
 
             if use_direct_fallback {
