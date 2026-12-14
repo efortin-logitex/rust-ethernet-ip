@@ -1392,6 +1392,50 @@ async fn whole_dword_batch_bool_writes_build_on_each_other() {
 }
 
 #[tokio::test]
+async fn recovered_batch_operations_do_not_stop_a_batch_without_continue_on_error() {
+    // Both recoveries finish inside the packet, so a batch that recovers is
+    // not a failed batch, even with continue_on_error off.
+    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
+        reject_read_modify_write: true,
+        ..SimBehavior::default()
+    })
+    .await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    client.configure_batch_operations(BatchConfig {
+        continue_on_error: false,
+        ..BatchConfig::default()
+    });
+    // A wrong declaration makes the read recover; 0x4E is refused, so the
+    // BOOL write falls back to a whole-DWORD write.
+    client.declare_array_kind("BOOL_ARRAY", ArrayKind::Ordinary);
+
+    let results = client
+        .execute_batch(&[
+            BatchOperation::Read {
+                tag_name: "BOOL_ARRAY[33]".to_string(),
+            },
+            BatchOperation::Write {
+                tag_name: "BOOL_ARRAY[4]".to_string(),
+                value: PlcValue::Bool(true),
+            },
+        ])
+        .await
+        .expect("batch recovers");
+    // BOOL_ARRAY[i] starts true when i % 3 == 0.
+    assert!(
+        matches!(results[0].result, Ok(Some(PlcValue::Bool(true)))),
+        "{:?}",
+        results[0]
+    );
+    assert!(matches!(results[1].result, Ok(None)), "{:?}", results[1]);
+    assert_eq!(
+        client.read_tag("BOOL_ARRAY[4]").await.expect("read back"),
+        PlcValue::Bool(true)
+    );
+}
+
+#[tokio::test]
 async fn simulated_plc_get_tag_attributes_known_tag() {
     let sim = SimulatedPlc::start().await;
     let addr = format!("{}", sim.address);
