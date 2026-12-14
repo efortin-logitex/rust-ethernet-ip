@@ -603,6 +603,7 @@ fn build_get_attribute_list_response(
             );
         }
     };
+    let tag_name = canonical_tag_name(tags, tag_name);
 
     let path_words = cip_request[1] as usize;
     let attrs_start = 2 + path_words * 2;
@@ -667,6 +668,7 @@ fn build_read_response_from_cip_request(
 ) -> Vec<u8> {
     let (tag_name, element_index) =
         parse_tag_and_path(cip_request).unwrap_or(("DINT_TAG".to_string(), None));
+    let tag_name = canonical_tag_name(tags, tag_name);
     let read_count = behavior.record_read(&tag_name);
 
     if let Some(status) = behavior.read_failure_status(&tag_name, read_count) {
@@ -738,6 +740,7 @@ fn handle_write_cip_request(
         Some(value) => value,
         None => return build_cip_error_reply(CIP_REPLY_WRITE, CIP_STATUS_PATH_SEGMENT_ERROR),
     };
+    let tag_name = canonical_tag_name(tags, tag_name);
 
     behavior.record_write(&tag_name);
 
@@ -1028,6 +1031,7 @@ fn build_read_fragmented_response(
             );
         }
     };
+    let tag_name = canonical_tag_name(tags, tag_name);
     let read_count = behavior.record_read(&tag_name);
     if let Some(status) = behavior.read_failure_status(&tag_name, read_count) {
         return build_cip_error_reply(CIP_REPLY_READ_TAG_FRAGMENTED, status);
@@ -1148,6 +1152,7 @@ fn handle_write_fragmented(
             );
         }
     };
+    let tag_name = canonical_tag_name(tags, tag_name);
 
     behavior.record_write(&tag_name);
 
@@ -1641,6 +1646,7 @@ fn handle_read_modify_write(
     let Some((tag_name, element_index)) = parse_tag_and_path(cip_request) else {
         return build_cip_error_reply(CIP_REPLY_READ_MODIFY_WRITE, CIP_STATUS_PATH_SEGMENT_ERROR);
     };
+    let tag_name = canonical_tag_name(tags, tag_name);
     behavior.record_write(&tag_name);
     if behavior.should_fail_write(&tag_name) {
         return build_cip_error_reply(CIP_REPLY_READ_MODIFY_WRITE, CIP_STATUS_PATH_SEGMENT_ERROR);
@@ -1734,6 +1740,18 @@ fn write_bool_array_dword(items: &mut [TagValue], dword_index: usize, dword: u32
         }
     }
     true
+}
+
+/// Logix tag names ignore case: resolves a requested name to the stored one.
+fn canonical_tag_name(tags: &Arc<Mutex<HashMap<String, TagValue>>>, name: String) -> String {
+    let tags = tags.lock().expect("tag lock");
+    if tags.contains_key(&name) {
+        return name;
+    }
+    tags.keys()
+        .find(|key| key.eq_ignore_ascii_case(&name))
+        .cloned()
+        .unwrap_or(name)
 }
 
 fn parse_tag_and_path(cip_request: &[u8]) -> Option<(String, Option<usize>)> {
