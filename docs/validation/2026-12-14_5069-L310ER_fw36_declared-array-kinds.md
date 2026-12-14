@@ -9,18 +9,18 @@
 | Topology | Direct Ethernet to the controller's embedded port, route `[1,0]` (CPU slot 0) |
 | Build | `declare_array_kind` branch (on top of the fragmented-read changes) |
 | Binding | Rust (`examples/round_trip_bench.rs`, release build) |
-| Access | Read-only, except the one write test described under Value Check, made on a dedicated test tag with the maintainer's authorization |
+| Access | Read-only, except the two write runs described under Value Check, made on a dedicated test tag with the maintainer's authorization |
 
 ## Safety and Restore Plan
 
 Read-only reads against a controller running its production program, paused
 20 s after every 150 requests; the two runs were sequential.
 
-The single write test (see Value Check) was authorized by the maintainer and
+The two write runs (see Value Check) were authorized by the maintainer and
 ran only on a dedicated controller-scope `BOOL[64]` created for these tests
-and unused by the program. Its starting DWORDs were captured raw
+and unused by the program. Each run captured the starting DWORDs raw
 (`00000000 00000000`, stable over 2 s), and every written bit was written back
-to its starting value and confirmed raw at the end of the run.
+to its starting value and confirmed raw at the end of that run.
 
 ## Method
 
@@ -76,7 +76,13 @@ other case: read as an ordinary element, an index past the DWORD count (2
 and 34 on this `BOOL[64]`) answers general status `0x05`, while index 1
 answers a `0xD3` DWORD. The client treats `0x05` as possible schema drift,
 so that read recovers too; the simulator now answers `0x05` the same way and
-a test pins a first read at index 39.
+a test pins a first read at index 39. Rechecked on this controller with the
+array holding the known pattern: a fresh client with a wrong ordinary
+declaration read element 34 as false and element 40 as true as its first
+read, each with one type contradiction and one successful recovery. That run
+wrote the pattern in one batch and cleared it in another, on the same
+dedicated test tag, from and back to the captured raw start
+`00000000 00000000`.
 
 ## Not Covered
 
@@ -87,8 +93,8 @@ a test pins a first read at index 39.
 
 ## Restore Confirmation
 
-The write test restored every bit it changed; the raw read at the end
-returned the starting DWORDs.
+Each write run restored every bit it changed; the raw read at the end of each
+returned its starting DWORDs.
 
 ## Verdict
 
