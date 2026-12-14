@@ -289,6 +289,20 @@ async fn remembered_large_tag_that_shrank_reads_correctly_and_is_forgotten() {
 }
 
 #[tokio::test]
+async fn remembered_large_tag_that_became_a_bool_array_reads_like_a_plain_read() {
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    client.read_tag("LARGE_UDT").await.expect("learn large tag");
+    sim.replace_with_bool_array("LARGE_UDT", (0..32).map(|index| index == 1));
+
+    let remembered = client.read_tag("LARGE_UDT").await.expect("first read");
+    let mut fresh = EipClient::connect(&addr).await.expect("connect");
+    let plain = fresh.read_tag("LARGE_UDT").await.expect("plain read");
+    assert_eq!(remembered, plain);
+}
+
+#[tokio::test]
 async fn simulated_plc_batch_string_write_read_round_trip() {
     let sim = SimulatedPlc::start().await;
     let addr = format!("{}", sim.address);

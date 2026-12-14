@@ -1179,7 +1179,11 @@ impl EipClient {
         let (reassembled, fragments) = self.read_tag_fragmented_bytes(tag_path).await?;
         if fragments == 1 {
             self.forget_fragmented(tag_path);
-            if reassembled.len() >= 2
+            // An element path that now answers a packed BOOL DWORD needs the
+            // element's bit, which only the array-kind recovery extracts. A
+            // whole-tag path decodes the DWORD as a plain read would.
+            if tag_path.trim_end().ends_with(']')
+                && reassembled.len() >= 2
                 && u16::from_le_bytes([reassembled[0], reassembled[1]]) == values::BOOL_ARRAY_DWORD
             {
                 return Err(EtherNetIpError::DataTypeMismatch {
