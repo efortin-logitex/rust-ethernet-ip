@@ -1,4 +1,4 @@
-# 2026-12-14 Real-Hardware Validation — 5069-L310ER firmware 36: declared array kinds
+# 2026-12-14 Real-Hardware Validation - 5069-L310ER firmware 36: declared array kinds
 
 ## Target
 
@@ -26,19 +26,19 @@ Round trips are counted on the wire (`SendRRData` frames). 30 calls per row.
 
 ## Performance Results
 
-| Call | Undeclared RTT cold / warm | Declared RTT cold / warm | Cold p50 / p95 ms, undeclared → declared |
+| Call | Undeclared RTT cold / warm | Declared RTT cold / warm | Cold p50 / p95 ms, undeclared -> declared |
 |---|---|---|---|
-| `read_tag` element of a controller DINT array | 2 / 1 | **1** / 1 | 1.16 / 1.36 → 0.73 / 2.53 |
-| `read_tag` element of a DINT array inside a UDT | 2 / 1 | **1** / 1 | 1.16 / 1.44 → 0.63 / 2.45 |
-| `execute_batch` 6 reads, 5 of them elements of distinct arrays | 6 / 1 | **1** / 1 | 3.99 / 4.79 → 1.04 / 1.27 |
+| `read_tag` element of a controller DINT array | 2 / 1 | **1** / 1 | 1.16 / 1.36 -> 0.73 / 2.53 |
+| `read_tag` element of a DINT array inside a UDT | 2 / 1 | **1** / 1 | 1.16 / 1.44 -> 0.63 / 2.45 |
+| `execute_batch` 6 reads, 5 of them elements of distinct arrays | 6 / 1 | **1** / 1 | 3.99 / 4.79 -> 1.04 / 1.27 |
 
 A second pair of runs used a controller-scope `BOOL[64]` (packed DWORDs on
 the wire), declared as packed BOOL, with the DINT array declared ordinary:
 
-| Call | Undeclared RTT cold / warm | Declared RTT cold / warm | Cold p50 / p95 ms, undeclared → declared |
+| Call | Undeclared RTT cold / warm | Declared RTT cold / warm | Cold p50 / p95 ms, undeclared -> declared |
 |---|---|---|---|
-| `read_tag` element 33 of the `BOOL[64]` | 2 / 1 | **1** / 1 | 1.15 / 1.35 → 0.58 / 0.80 |
-| `execute_batch` 2 `BOOL[]` elements + 1 DINT element | 3 / 1 | **1** / 1 | 2.00 / 3.09 → 0.84 / 1.96 |
+| `read_tag` element 33 of the `BOOL[64]` | 2 / 1 | **1** / 1 | 1.15 / 1.35 -> 0.58 / 0.80 |
+| `execute_batch` 2 `BOOL[]` elements + 1 DINT element | 3 / 1 | **1** / 1 | 2.00 / 3.09 -> 0.84 / 1.96 |
 
 No call failed; round-trip counts had zero spread. Warm calls were already one
 round trip through the cache. The p95 of the declared single reads is wider
