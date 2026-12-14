@@ -241,6 +241,31 @@ async fn large_structure_reads_skip_the_dry_read_tag_after_the_first() {
 }
 
 #[tokio::test]
+async fn remembered_large_tag_that_disappears_fails_like_an_unknown_tag() {
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    let unknown = client
+        .read_tag("NO_SUCH_TAG")
+        .await
+        .expect_err("unknown tag")
+        .to_string();
+    client.read_tag("LARGE_UDT").await.expect("learn large tag");
+
+    sim.remove_tag("LARGE_UDT");
+    let missing = client
+        .read_tag("LARGE_UDT")
+        .await
+        .expect_err("removed tag")
+        .to_string();
+    assert_eq!(
+        missing.replace("LARGE_UDT", "NO_SUCH_TAG"),
+        unknown,
+        "same error as a tag that was never remembered"
+    );
+}
+
+#[tokio::test]
 async fn remembered_large_tag_that_shrank_reads_correctly_and_is_forgotten() {
     let sim = SimulatedPlc::start().await;
     let addr = format!("{}", sim.address);
