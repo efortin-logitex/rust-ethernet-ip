@@ -706,6 +706,67 @@ async fn wrong_array_kind_declaration_is_detected_and_read_correctly() {
 }
 
 #[tokio::test]
+async fn wrong_array_kind_declarations_never_yield_wrong_batch_values() {
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    client.declare_array_kind("DINT_ARRAY", ArrayKind::PackedBool);
+    client.declare_array_kind("BOOL_ARRAY", ArrayKind::Ordinary);
+
+    let operations: Vec<BatchOperation> = ["DINT_ARRAY[4]", "BOOL_ARRAY[34]", "BOOL_ARRAY[36]"]
+        .iter()
+        .map(|tag_name| BatchOperation::Read {
+            tag_name: tag_name.to_string(),
+        })
+        .collect();
+    let expected = [
+        PlcValue::Dint(50),
+        PlcValue::Bool(false),
+        PlcValue::Bool(true),
+    ];
+    for pass in 0..2 {
+        let results = client.execute_batch(&operations).await.expect("batch");
+        for (result, expected) in results.iter().zip(&expected) {
+            match &result.result {
+                Ok(Some(value)) => assert_eq!(value, expected, "pass {pass}: {result:?}"),
+                other => panic!("pass {pass}: expected {expected:?}, got {other:?}"),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn write_tag_ignores_a_wrong_array_kind_declaration() {
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    client.declare_array_kind("BOOL_ARRAY", ArrayKind::Ordinary);
+
+    let before = sim.send_rr_count();
+    client
+        .write_tag("BOOL_ARRAY[4]", PlcValue::Bool(true))
+        .await
+        .expect("write");
+    // Top-level element writes always confirm the kind with the controller:
+    // probe, DWORD read, DWORD write, and no failed element write first.
+    // (Nested paths such as `Udt[0].Bits[3]` take a separate guarded branch
+    // that the simulator has no tag for.)
+    assert_eq!(sim.send_rr_count() - before, 3);
+
+    client.refresh_schema().await;
+    for (index, expected) in [(3, true), (4, true), (5, false), (6, true)] {
+        assert_eq!(
+            client
+                .read_tag(&format!("BOOL_ARRAY[{index}]"))
+                .await
+                .expect("read back"),
+            PlcValue::Bool(expected),
+            "BOOL_ARRAY[{index}]"
+        );
+    }
+}
+
+#[tokio::test]
 async fn declared_array_kinds_let_a_cold_batch_skip_probes() {
     let sim = SimulatedPlc::start().await;
     let addr = format!("{}", sim.address);
