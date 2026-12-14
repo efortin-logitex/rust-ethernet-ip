@@ -2372,13 +2372,6 @@ impl EipClient {
         Ok(())
     }
 
-    /// Special workaround for BOOL arrays: reads DWORD, modifies bit, writes back.
-    ///
-    /// Note: This is a read-modify-write operation. Callers must ensure exclusive
-    /// access to the client for the entire duration (the `&mut self` requirement
-    /// provides this guarantee in safe Rust; FFI callers are protected by the global mutex).
-    ///
-    /// Reference: 1756-PM020, Page 797-811 (BOOL Array Access)
     /// Sends Read Modify Write Tag (0x4E) with 32-bit OR and AND masks to the
     /// path of `read_request`, a one-element Read Tag request for a 4-byte
     /// target. Returns `Ok(false)`, with nothing written, when the controller
@@ -2403,14 +2396,28 @@ impl EipClient {
         let response = self.send_cip_request(&read_request).await?;
         let cip_data = self.extract_cip_from_response(&response)?;
         if cip_data.get(2).copied() == Some(CIP_STATUS_SERVICE_NOT_SUPPORTED) {
-            self.read_modify_write_unsupported
-                .store(true, Ordering::Relaxed);
+            if !self
+                .read_modify_write_unsupported
+                .swap(true, Ordering::Relaxed)
+            {
+                tracing::warn!(
+                    "controller does not support Read Modify Write Tag (0x4E); bit writes \
+                     fall back to whole-word writes, which can overwrite bits the program \
+                     changes meanwhile, until the route changes or refresh_schema() runs"
+                );
+            }
             return Ok(false);
         }
         self.check_cip_error(&cip_data)?;
         Ok(true)
     }
 
+    /// Writes one element of a packed BOOL array: reads its DWORD to confirm
+    /// the array is still a packed BOOL array, then sets or clears the bit with
+    /// Read Modify Write Tag (0x4E), or writes the whole DWORD back where the
+    /// controller does not support that service.
+    ///
+    /// Reference: 1756-PM020, Page 797-811 (BOOL Array Access)
     async fn write_bool_array_element_workaround(
         &mut self,
         base_array_name: &str,

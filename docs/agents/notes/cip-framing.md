@@ -88,3 +88,12 @@ of a REAL. A controller that answers `0x08` (service not supported) gets the
 older whole-word write, and the client remembers that answer; no other error
 falls back, so a failed write is never sent twice. The test simulator models
 this behaviour, REAL included.
+
+The checking read narrows the risk but does not close it. A whole-word Write
+Tag carries its data type, so a controller refuses it with `0x2107` if the
+tag became a REAL after the read; `0x4E` carries none. A tag replaced online
+(or a route changed by another clone) between the read and the `0x4E` is
+therefore written without a type check. The window is one round trip for a
+single write; in a batch, every checking read runs before the first packet
+is sent. Callers that edit tags online should pause bit writes around the
+edit and call `refresh_schema()` afterwards.
