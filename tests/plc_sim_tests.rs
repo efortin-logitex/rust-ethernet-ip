@@ -565,6 +565,48 @@ async fn simulated_plc_read_array_range_real() {
 }
 
 #[tokio::test]
+async fn simulated_plc_read_array_range_uses_one_round_trip_when_it_fits() {
+    // The element type comes back in the reply, so no separate type probe is sent,
+    // and 40 data bytes fit in one reply.
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    let before = sim.send_rr_count();
+    let values = client
+        .read_array_range("DINT_ARRAY", 0, 10)
+        .await
+        .expect("read range");
+    let round_trips = sim.send_rr_count() - before;
+
+    assert_eq!(values.len(), 10);
+    assert_eq!(values[9], PlcValue::Dint(100));
+    assert_eq!(round_trips, 1, "CIP round trips for a 10-DINT range");
+}
+
+#[tokio::test]
+async fn simulated_plc_read_array_range_spans_fragments_from_offset_start() {
+    // 150 REALs from index 10 are 600 data bytes: one 492-byte fragment plus one
+    // 108-byte fragment, each repeating the 2-byte REAL type prefix.
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    let before = sim.send_rr_count();
+    let values = client
+        .read_array_range("LARGE_REAL_ARRAY", 10, 150)
+        .await
+        .expect("read range");
+    let round_trips = sim.send_rr_count() - before;
+
+    let expected: Vec<PlcValue> = (10..160)
+        .map(|index| PlcValue::Real(index as f32 * 0.5))
+        .collect();
+    assert_eq!(values, expected);
+    assert_eq!(round_trips, 2, "CIP round trips for a 600-byte range");
+}
+
+#[tokio::test]
 async fn simulated_plc_get_tag_attributes_known_tag() {
     let sim = SimulatedPlc::start().await;
     let addr = format!("{}", sim.address);

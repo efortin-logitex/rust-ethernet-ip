@@ -285,6 +285,15 @@ impl SimulatedPlc {
                         .collect(),
                 ),
             ),
+            (
+                // 800 data bytes: a full range read needs two 492-byte fragments.
+                "LARGE_REAL_ARRAY".to_string(),
+                TagValue::Array(
+                    (0..200)
+                        .map(|index| TagValue::Real(index as f32 * 0.5))
+                        .collect(),
+                ),
+            ),
         ])));
 
         tokio::spawn(run_server(
@@ -949,7 +958,7 @@ fn build_read_fragmented_response(
     behavior: &Arc<SimRuntimeBehavior>,
 ) -> Vec<u8> {
     let cip_request = extract_cip_request(payload);
-    let (tag_name, _) = match parse_tag_and_path(&cip_request) {
+    let (tag_name, element_index) = match parse_tag_and_path(&cip_request) {
         Some(value) => value,
         None => {
             return build_cip_error_reply(
@@ -962,6 +971,7 @@ fn build_read_fragmented_response(
     if let Some(status) = behavior.read_failure_status(&tag_name, read_count) {
         return build_cip_error_reply(CIP_REPLY_READ_TAG_FRAGMENTED, status);
     }
+    let requested_count = parse_read_element_count(&cip_request).unwrap_or(1) as usize;
 
     let path_words = cip_request[1] as usize;
     let data_start = 2 + (path_words * 2);
@@ -976,7 +986,24 @@ fn build_read_fragmented_response(
     ]) as usize;
 
     let tags_guard = tags.lock().expect("tag lock");
-    let Some((prefix, data)) = tags_guard.get(&tag_name).and_then(structured_reply_parts) else {
+    let parts = match tags_guard.get(&tag_name) {
+        Some(structured @ (TagValue::CustomString { .. } | TagValue::Structure { .. })) => {
+            structured_reply_parts(structured)
+        }
+        // Atomic values and arrays: the same type and data a plain Read Tag with this
+        // element path and count would return, sliced by the fragment offset.
+        Some(value) => {
+            let reply = build_value_response(value.clone(), element_index, requested_count);
+            if reply.len() < 6 || reply[2] != CIP_STATUS_SUCCESS {
+                let mut error = reply;
+                error[0] = CIP_REPLY_READ_TAG_FRAGMENTED;
+                return error;
+            }
+            Some((reply[4..6].to_vec(), reply[6..].to_vec()))
+        }
+        None => None,
+    };
+    let Some((prefix, data)) = parts else {
         return build_cip_error_reply(CIP_REPLY_READ_TAG_FRAGMENTED, CIP_STATUS_PATH_SEGMENT_ERROR);
     };
     // Hardware (CompactLogix 5380 fw 36): the offset counts data bytes only, an offset
