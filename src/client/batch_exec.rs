@@ -614,7 +614,7 @@ impl EipClient {
                     && let Some((base_name, index)) = self.parse_array_element_access(tag_name)
                 {
                     let generation = self.schema_generation();
-                    let is_packed_bool = self.detect_bool_array_path(&base_name).await?;
+                    let is_packed_bool = self.detect_bool_array_path_for_write(&base_name).await?;
                     let mut classification = PreparedArrayClassification {
                         array_path: base_name.clone(),
                         is_packed_bool,
@@ -644,7 +644,8 @@ impl EipClient {
                                 .schema_type_contradictions
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let generation = self.schema_generation();
-                            let is_packed_bool = self.detect_bool_array_path(&base_name).await?;
+                            let is_packed_bool =
+                                self.detect_bool_array_path_for_write(&base_name).await?;
                             classification = PreparedArrayClassification {
                                 array_path: base_name.clone(),
                                 is_packed_bool,

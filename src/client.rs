@@ -111,6 +111,21 @@ struct DiagnosticCounters {
 struct ArrayTypeCacheEntry {
     generation: u64,
     is_packed_bool: bool,
+    /// Supplied by [`EipClient::declare_array_kind`] rather than probed. Reads
+    /// trust it (their replies are type-checked); writes probe instead.
+    declared: bool,
+}
+
+/// How an array tag is stored, as the caller's configuration knows it.
+///
+/// Declaring the kind with [`EipClient::declare_array_kind`] spares the type
+/// probe a read otherwise sends on the first access to each array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrayKind {
+    /// A `BOOL[]` array, which Logix stores as packed 32-bit words (`0x00D3`).
+    PackedBool,
+    /// Any other array: atomic or structure elements.
+    Ordinary,
 }
 
 impl DiagnosticCounters {
@@ -1213,6 +1228,56 @@ impl EipClient {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
+    /// Records the storage kind of an array from the caller's configuration, so
+    /// reads skip the one-element type probe on the first access to it.
+    ///
+    /// `array_path` is the array as written in tag names, without an index:
+    /// `"MyArray"` for `"MyArray[5]"`, `"MyUdt.Values"` for `"MyUdt.Values[3]"`,
+    /// `"Program:Main.Flags"` for `"Program:Main.Flags[40]"`.
+    ///
+    /// A declaration only replaces the probe for reads, single and batched. Every
+    /// read reply carries the element type, so a wrong declaration is detected:
+    /// the read is retried once after a real probe and returns the correct value,
+    /// at the cost of the recovery round trips. Writes never rely on a
+    /// declaration; they confirm the kind with the controller as before.
+    ///
+    /// A kind already learned from the controller is kept. Declarations belong
+    /// to the current schema generation: [`EipClient::refresh_schema`] and route
+    /// changes clear them with the rest of the cache, so declare again after
+    /// either. Clones of this client share declarations.
+    pub fn declare_array_kind(&self, array_path: &str, kind: ArrayKind) {
+        let generation = self.schema_generation();
+        let mut cache = self
+            .array_type_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = cache.get(array_path)
+            && entry.generation == generation
+            && !entry.declared
+        {
+            return;
+        }
+        cache.insert(
+            array_path.to_string(),
+            ArrayTypeCacheEntry {
+                generation,
+                is_packed_bool: kind == ArrayKind::PackedBool,
+                declared: true,
+            },
+        );
+    }
+
+    /// True when the cached kind of `array_path` was learned from the
+    /// controller in the current generation (not merely declared).
+    fn array_kind_is_probed(&self, array_path: &str) -> bool {
+        let generation = self.schema_generation();
+        self.array_type_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(array_path)
+            .is_some_and(|entry| entry.generation == generation && !entry.declared)
+    }
+
     fn cached_array_is_packed_bool(&self, array_path: &str) -> Option<bool> {
         let generation = self.schema_generation();
         let mut cache = self
@@ -1269,6 +1334,7 @@ impl EipClient {
             ArrayTypeCacheEntry {
                 generation,
                 is_packed_bool,
+                declared: false,
             },
         );
         true
@@ -1735,6 +1801,22 @@ impl EipClient {
             }
             _ => None,
         }
+    }
+
+    /// Kind of `array_path` for a write: a declared kind is not enough, because a
+    /// write sent with the wrong addressing cannot be detected and undone.
+    async fn detect_bool_array_path_for_write(
+        &mut self,
+        array_path: &str,
+    ) -> crate::error::Result<bool> {
+        if !self.array_kind_is_probed(array_path) {
+            // Dropping a declaration is not a cache eviction; do not count it as one.
+            self.array_type_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(array_path);
+        }
+        self.detect_bool_array_path(array_path).await
     }
 
     async fn detect_bool_array_path(&mut self, array_path: &str) -> crate::error::Result<bool> {
@@ -2207,7 +2289,10 @@ impl EipClient {
                 self.diagnostic_counters
                     .schema_type_contradictions
                     .fetch_add(1, Ordering::Relaxed);
-                if !self.detect_bool_array_path(base_array_name).await? {
+                if !self
+                    .detect_bool_array_path_for_write(base_array_name)
+                    .await?
+                {
                     let tag_name = format!("{base_array_name}[{index}]");
                     return self
                         .write_tag_direct(&tag_name, &PlcValue::Bool(bool_value))
@@ -3477,7 +3562,7 @@ impl EipClient {
 
         if let PlcValue::Bool(_) = value
             && let Some((parent_path, index)) = self.parse_final_array_element_access(tag_name)
-            && self.detect_bool_array_path(&parent_path).await?
+            && self.detect_bool_array_path_for_write(&parent_path).await?
         {
             return self
                 .write_bool_array_element_workaround(&parent_path, index, value)
@@ -4730,6 +4815,29 @@ mod array_type_cache_tests {
         assert_eq!(client.cached_array_is_packed_bool("BoolArray"), Some(true));
         assert_eq!(client.cached_array_is_packed_bool("DintArray"), Some(false));
         assert_eq!(client.cached_array_is_packed_bool("UnknownArray"), None);
+    }
+
+    #[test]
+    fn declarations_fill_the_cache_but_never_override_a_probed_kind() {
+        let client = EipClient::new_unconnected_for_testing();
+        let cloned = client.clone();
+
+        client.cache_array_is_packed_bool("ProbedArray", false);
+        client.declare_array_kind("ProbedArray", super::ArrayKind::PackedBool);
+        client.declare_array_kind("DeclaredArray", super::ArrayKind::PackedBool);
+        client.declare_array_kind("DeclaredArray", super::ArrayKind::Ordinary);
+
+        assert_eq!(
+            client.cached_array_is_packed_bool("ProbedArray"),
+            Some(false)
+        );
+        assert!(client.array_kind_is_probed("ProbedArray"));
+        assert_eq!(
+            cloned.cached_array_is_packed_bool("DeclaredArray"),
+            Some(false),
+            "a later declaration replaces an earlier one, and clones share it"
+        );
+        assert!(!client.array_kind_is_probed("DeclaredArray"));
     }
 
     #[test]

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added `EipClient::declare_array_kind` and `ArrayKind` so an application that
+  knows its tags' layout can declare whether an array is a packed `BOOL[]` or
+  an ordinary array. Reads, single and batched, then skip the type probe on the
+  first access to each array: a cold read of an array element drops from 2 CIP
+  round trips to 1, and a cold batch no longer sends one probe per distinct
+  array first (6 round trips to 1 for five arrays, measured on hardware). Read
+  replies are still type-checked, so a wrong declaration costs one recovery
+  round and never returns wrong data. Writes ignore declarations and confirm
+  the kind with the controller as before. Declarations are cleared by
+  `refresh_schema()` and route changes, like the rest of the array-kind cache.
+
 ### Changed
 
 - `read_array_range` reads the range with Read Tag Fragmented (`0x52`)

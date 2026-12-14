@@ -23,6 +23,10 @@
 //! does). `BENCH_VERIFY_RANGE=name:start:count` first compares
 //! `read_array_range` with element-by-element `read_tag` reads of the same range.
 //!
+//! `BENCH_DECLARE=name=bool;other=ordinary` declares array kinds with
+//! `declare_array_kind` (re-declared after every refresh), so cold reads can
+//! skip the type probe.
+//!
 //! Cold calls run right after `refresh_schema()`, which clears the array-kind
 //! cache, so they pay any type probe; warm calls reuse it.
 //!
@@ -32,7 +36,7 @@
 //!   cargo run --release --example round_trip_bench -- --json out.json
 //! ```
 
-use rust_ethernet_ip::{BatchOperation, EipClient, RoutePath};
+use rust_ethernet_ip::{ArrayKind, BatchOperation, EipClient, RoutePath};
 use serde::Serialize;
 use std::env;
 use std::io;
@@ -126,6 +130,7 @@ struct Bench {
     pause: Duration,
     since_pause: u64,
     iterations: usize,
+    declarations: Vec<(String, ArrayKind)>,
     results: Vec<ShapeResult>,
 }
 
@@ -186,6 +191,9 @@ impl Bench {
         for _ in 0..self.iterations {
             if cold {
                 self.client.refresh_schema().await;
+                for (array_path, kind) in &self.declarations {
+                    self.client.declare_array_kind(array_path, *kind);
+                }
             }
             let (trips, elapsed, ok) = self.run_once(&call).await;
             round_trips.push(trips);
@@ -235,6 +243,24 @@ fn parse_range(spec: &str) -> Result<(String, u32, u32), BoxError> {
         return Err(format!("range '{spec}' is not name:start:count").into());
     };
     Ok((name.to_string(), start.parse()?, count.parse()?))
+}
+
+/// Parses `name=bool;name=ordinary` array-kind declarations.
+fn parse_declarations(spec: &str) -> Result<Vec<(String, ArrayKind)>, BoxError> {
+    spec.split(';')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let (name, kind) = entry
+                .rsplit_once('=')
+                .ok_or_else(|| format!("declaration '{entry}' is not name=bool|ordinary"))?;
+            let kind = match kind {
+                "bool" => ArrayKind::PackedBool,
+                "ordinary" => ArrayKind::Ordinary,
+                other => return Err(format!("unknown array kind '{other}'").into()),
+            };
+            Ok((name.to_string(), kind))
+        })
+        .collect()
 }
 
 fn env_or(name: &str, default: &str) -> String {
@@ -302,8 +328,12 @@ async fn main() -> Result<(), BoxError> {
         pause: Duration::from_secs(env_number("BENCH_PAUSE_SECS", 20)),
         since_pause: 0,
         iterations: env_number("BENCH_ITERATIONS", 30),
+        declarations: parse_declarations(&env_or("BENCH_DECLARE", ""))?,
         results: Vec::new(),
     };
+    for (array_path, kind) in &bench.declarations {
+        bench.client.declare_array_kind(array_path, *kind);
+    }
 
     for (variable, shape) in [
         ("BENCH_DINT", "scalar"),

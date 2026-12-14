@@ -2,7 +2,7 @@ mod plc_sim;
 
 use plc_sim::{SimBehavior, SimulatedPlc};
 use rust_ethernet_ip::error::EtherNetIpError;
-use rust_ethernet_ip::{BatchError, EipClient, PlcValue};
+use rust_ethernet_ip::{ArrayKind, BatchError, BatchOperation, EipClient, PlcValue};
 
 #[tokio::test]
 async fn simulated_plc_read_write_dint() {
@@ -651,6 +651,140 @@ async fn fragmented_read_error_without_route_is_sent_once() {
         .await
         .expect_err("unknown array");
     assert_eq!(sim.send_rr_count() - before, 1, "{error}");
+}
+
+#[tokio::test]
+async fn declared_array_kinds_skip_the_first_read_probe() {
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    client.declare_array_kind("DINT_ARRAY", ArrayKind::Ordinary);
+    client.declare_array_kind("BOOL_ARRAY", ArrayKind::PackedBool);
+
+    let before = sim.send_rr_count();
+    let dint = client.read_tag("DINT_ARRAY[4]").await.expect("read DINT");
+    let dint_trips = sim.send_rr_count() - before;
+    let before = sim.send_rr_count();
+    // BOOL_ARRAY[i] is true when i % 3 == 0; index 33 lives in the second DWORD.
+    let flag = client.read_tag("BOOL_ARRAY[33]").await.expect("read BOOL");
+    let bool_trips = sim.send_rr_count() - before;
+    let before = sim.send_rr_count();
+    let real = client.read_tag("REAL_ARRAY[2]").await.expect("read REAL");
+    let undeclared_trips = sim.send_rr_count() - before;
+
+    assert_eq!(dint, PlcValue::Dint(50));
+    assert_eq!(flag, PlcValue::Bool(true));
+    assert_eq!(real, PlcValue::Real(3.5));
+    assert_eq!(dint_trips, 1, "declared ordinary array: no probe");
+    assert_eq!(bool_trips, 1, "declared packed BOOL array: no probe");
+    assert_eq!(undeclared_trips, 2, "undeclared array still probes once");
+}
+
+#[tokio::test]
+async fn wrong_array_kind_declaration_is_detected_and_read_correctly() {
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    client.declare_array_kind("DINT_ARRAY", ArrayKind::PackedBool);
+    client.declare_array_kind("BOOL_ARRAY", ArrayKind::Ordinary);
+
+    assert_eq!(
+        client.read_tag("DINT_ARRAY[4]").await.expect("read DINT"),
+        PlcValue::Dint(50)
+    );
+    assert_eq!(
+        client.read_tag("BOOL_ARRAY[34]").await.expect("read BOOL"),
+        PlcValue::Bool(false)
+    );
+    assert_eq!(
+        client.read_tag("BOOL_ARRAY[36]").await.expect("read BOOL"),
+        PlcValue::Bool(true)
+    );
+    let metrics = client.schema_cache_metrics();
+    assert_eq!(metrics.datatype_contradictions, 2);
+    assert_eq!(metrics.successful_read_recoveries, 2);
+}
+
+#[tokio::test]
+async fn declared_array_kinds_let_a_cold_batch_skip_probes() {
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    client.declare_array_kind("DINT_ARRAY", ArrayKind::Ordinary);
+    client.declare_array_kind("BOOL_ARRAY", ArrayKind::PackedBool);
+    client.declare_array_kind("REAL_ARRAY", ArrayKind::Ordinary);
+
+    let operations: Vec<BatchOperation> = ["DINT_ARRAY[1]", "BOOL_ARRAY[3]", "REAL_ARRAY[0]"]
+        .iter()
+        .map(|tag_name| BatchOperation::Read {
+            tag_name: tag_name.to_string(),
+        })
+        .collect();
+    let before = sim.send_rr_count();
+    let results = client.execute_batch(&operations).await.expect("batch");
+    let round_trips = sim.send_rr_count() - before;
+
+    let values: Vec<PlcValue> = results
+        .into_iter()
+        .map(|result| result.result.expect("batch read").expect("value"))
+        .collect();
+    assert_eq!(
+        values,
+        vec![
+            PlcValue::Dint(20),
+            PlcValue::Bool(true),
+            PlcValue::Real(1.5)
+        ]
+    );
+    assert_eq!(round_trips, 1, "one Multiple Service Packet, no probes");
+}
+
+#[tokio::test]
+async fn batch_bool_write_ignores_a_wrong_array_kind_declaration() {
+    // A packed BOOL array declared as ordinary must still be written as a bit of
+    // its DWORD: writes confirm the kind with the controller.
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    client.declare_array_kind("BOOL_ARRAY", ArrayKind::Ordinary);
+
+    let before = sim.send_rr_count();
+    let results = client
+        .execute_batch(&[BatchOperation::Write {
+            tag_name: "BOOL_ARRAY[4]".to_string(),
+            value: PlcValue::Bool(true),
+        }])
+        .await
+        .expect("batch write");
+    let round_trips = sim.send_rr_count() - before;
+    assert!(results[0].result.is_ok(), "write result: {:?}", results[0]);
+    // Kind probe, then the DWORD read of the read-modify-write, then the packet.
+    assert_eq!(round_trips, 3, "the write confirmed the kind with a probe");
+
+    client.refresh_schema().await;
+    for (index, expected) in [(3, true), (4, true), (5, false), (6, true)] {
+        assert_eq!(
+            client
+                .read_tag(&format!("BOOL_ARRAY[{index}]"))
+                .await
+                .expect("read back"),
+            PlcValue::Bool(expected),
+            "BOOL_ARRAY[{index}]"
+        );
+    }
+}
+
+#[tokio::test]
+async fn refresh_schema_clears_array_kind_declarations() {
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    client.declare_array_kind("DINT_ARRAY", ArrayKind::Ordinary);
+    client.refresh_schema().await;
+
+    let before = sim.send_rr_count();
+    client.read_tag("DINT_ARRAY[4]").await.expect("read");
+    assert_eq!(sim.send_rr_count() - before, 2, "probe again after refresh");
 }
 
 #[tokio::test]
