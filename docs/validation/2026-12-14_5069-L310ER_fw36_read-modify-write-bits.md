@@ -85,6 +85,12 @@ Multiple Service Packet; the client never fell back to whole-DWORD writes.
 | Change batch | `800000BC 4000010C` | `800000BC 4000010C` |
 | Restore batch | `800000A3 C0000103` | `800000A3 C0000103` |
 
+Rechecked after review on the final code (case-insensitive pending DWORDs,
+`continue_on_error` handling), from a captured raw start of
+`00000000 00000000`: one batch set the ten pattern bits (0, 1, 5, 7, 31, 32,
+33, 40, 62, 63) and read back `800000A3 C0000103`; a second batch cleared
+them and read back `00000000 00000000`, the captured start.
+
 ## Not Covered
 
 - Atomicity against a program writing the same word between the read and the
