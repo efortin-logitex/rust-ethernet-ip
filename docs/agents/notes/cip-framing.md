@@ -67,7 +67,8 @@ test simulator models this format; keep it in step with any new capture.
 ## Read Modify Write Tag (`0x4E`) does not check the data type
 
 Request: `[0x4E][path words][path][mask size: UINT][OR mask][AND mask]`; the
-controller sets the OR bits, keeps only the AND bits, and answers `CE 00 00 00`.
+controller sets the OR bits, keeps only the AND bits, and answers `CE 00 00 00`
+(1756-PM020, transcribed in `docs/Logix_5000_Controllers_Data_Access.md`).
 Captured on a CompactLogix 5380 (5069-L310ER, firmware 36), route `[1,0]`:
 
 - It works on a DINT, an INT, a SINT and on one packed DWORD of a `BOOL[]`

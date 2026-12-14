@@ -572,6 +572,7 @@ pub struct EipClient {
     fragmented_tags: Arc<StdMutex<HashMap<String, u64>>>,
     /// SHARED ON CLONE: set once the controller refused Read Modify Write Tag
     /// (0x4E) as unsupported; bit writes then write the whole word instead.
+    /// Cleared with the schema caches (refresh and route changes).
     read_modify_write_unsupported: Arc<AtomicBool>,
     /// SHARED ON CLONE: route-path mutations must be visible through later registry lookups.
     route_path: Arc<StdMutex<Option<RoutePath>>>,
@@ -1144,6 +1145,9 @@ impl EipClient {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        // A new route can reach a different controller.
+        self.read_modify_write_unsupported
+            .store(false, Ordering::Relaxed);
         generation
     }
 

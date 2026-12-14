@@ -1,4 +1,4 @@
-# 2026-12-14 Real-Hardware Validation — 5069-L310ER firmware 36: bit writes with Read Modify Write Tag
+# 2026-12-14 Real-Hardware Validation - 5069-L310ER firmware 36: bit writes with Read Modify Write Tag
 
 ## Target
 
@@ -21,29 +21,37 @@ the `BOOL[64]`, bit-exact for the REAL).
 
 | Target | Mask size 1 | 2 | 4 | 8 |
 |---|---|---|---|---|
-| DINT | applied (low byte) | applied | applied | `0x03`, unchanged |
-| `BOOL[64]` element (one DWORD) | applied | applied | applied | `0x03`, unchanged |
-| REAL | **applied: `0.0` → `3e-45`** | applied | applied | `0x03`, unchanged |
+| DINT | applied (low byte) | accepted(1) | applied(2) | `0x03`, unchanged |
+| `BOOL[64]` element (one DWORD) | accepted(1) | accepted(1) | applied(2) | `0x03`, unchanged |
+| REAL | **applied: `0.0` -> `3e-45`** | applied | applied | `0x03`, unchanged |
 | INT | applied | applied | `0x03`, unchanged | `0x03`, unchanged |
 | SINT | applied | `0x03`, unchanged | `0x03`, unchanged | `0x03`, unchanged |
 | BOOL | accepted, value unchanged (bit 1 set) | `0x03` | `0x03` | `0x03` |
 
-An unknown tag answers `0x04`. The controller does not check the data type,
+(1) Sent after an earlier request had already set the bit, so the reply shows
+the size is accepted, not that the mask was applied. (2) Set and cleared in a
+separate run, read back each time. REAL, INT, SINT and BOOL were restored
+between sizes, so their "applied" entries were each observed.
+
+This matches 1756-PM020 ("Read Modify Write Tag Service (0x4e)", transcribed
+in `docs/Logix_5000_Controllers_Data_Access.md`): request
+`[mask size][OR masks][AND masks]`, sizes 1, 2, 4, 8 or 12, and error `0x03`
+for a size greater than the element. An unknown tag answers `0x04`. The controller does not check the data type,
 only the mask size, which is why the client keeps its type-checking read.
 
 ## Library Results
 
-| Call | Value before → after | Expected |
+| Call | Value before -> after | Expected |
 |---|---|---|
-| `write_tag("<dint>.3", true)` | `0x00000000` → `0x00000008` | yes |
-| `write_tag("<dint>.31", true)` | `0x00000008` → `0x80000008` | yes |
-| `write_tag("<dint>.3", false)` | `0x80000008` → `0x80000000` | yes |
-| `write_tag("<dint>.31", false)` | `0x80000000` → `0x00000000` | yes |
+| `write_tag("<dint>.3", true)` | `0x00000000` -> `0x00000008` | yes |
+| `write_tag("<dint>.31", true)` | `0x00000008` -> `0x80000008` | yes |
+| `write_tag("<dint>.3", false)` | `0x80000008` -> `0x80000000` | yes |
+| `write_tag("<dint>.31", false)` | `0x80000000` -> `0x00000000` | yes |
 | `write_tag("<real>.1", true)` | refused, `DataTypeMismatch`; REAL unchanged | yes |
-| `write_tag("<bool64>[36]", true)` | DWORD 1 `C0000103` → `C0000113` | yes |
-| `write_tag("<bool64>[63]", false)` | `C0000113` → `40000113` | yes |
-| `write_tag("<bool64>[36]", false)` | `40000113` → `40000103` | yes |
-| `write_tag("<bool64>[63]", true)` | `40000103` → `C0000103` | yes |
+| `write_tag("<bool64>[36]", true)` | DWORD 1 `C0000103` -> `C0000113` | yes |
+| `write_tag("<bool64>[63]", false)` | `C0000113` -> `40000113` | yes |
+| `write_tag("<bool64>[36]", false)` | `40000113` -> `40000103` | yes |
+| `write_tag("<bool64>[63]", true)` | `40000103` -> `C0000103` | yes |
 
 The client never recorded `0x4E` as unsupported, so every bit write above went
 through `0x4E`.

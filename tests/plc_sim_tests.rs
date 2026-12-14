@@ -1065,6 +1065,36 @@ async fn bool_array_element_write_keeps_a_bit_the_program_sets_meanwhile() {
 }
 
 #[tokio::test]
+async fn bit_write_to_a_dint_array_element_changes_only_that_bit() {
+    // DINT_ARRAY[i] = (i + 1) * 10, so element 2 is 30 (0b11110).
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+
+    client
+        .write_tag("DINT_ARRAY[2].0", PlcValue::Bool(true))
+        .await
+        .expect("set bit");
+    client
+        .write_tag("DINT_ARRAY[2].4", PlcValue::Bool(false))
+        .await
+        .expect("clear bit");
+
+    client.refresh_schema().await;
+    for (index, expected) in [(1, 20), (2, (30 | 1) & !16), (3, 40)] {
+        assert_eq!(
+            client
+                .read_tag(&format!("DINT_ARRAY[{index}]"))
+                .await
+                .expect("read back"),
+            PlcValue::Dint(expected),
+            "DINT_ARRAY[{index}]"
+        );
+    }
+    assert_eq!(sim.write_count("DINT_ARRAY"), 2, "two masked writes");
+}
+
+#[tokio::test]
 async fn dint_bit_write_on_a_real_is_refused_and_leaves_it_unchanged() {
     // A controller applies 0x4E masks to a REAL's bits, so the type check
     // must stay in front of the masked write.
