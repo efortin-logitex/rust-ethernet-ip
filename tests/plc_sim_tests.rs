@@ -898,6 +898,29 @@ async fn nested_bool_write_ignores_a_wrong_array_kind_declaration() {
 }
 
 #[tokio::test]
+async fn wrong_packed_bool_declaration_recovers_when_the_dword_read_fails() {
+    // Declared packed BOOL, DINT_ARRAY[4] is read as DWORD 0. The simulator
+    // refuses that first read (0x04), as a controller can refuse a DWORD read
+    // on an array that is not packed BOOL; the read must re-probe, not fail.
+    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
+        fail_read_once_on_counts: vec![("DINT_ARRAY".to_string(), 1)],
+        ..SimBehavior::default()
+    })
+    .await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    client.declare_array_kind("DINT_ARRAY", ArrayKind::PackedBool);
+
+    let value = client.read_tag("DINT_ARRAY[4]").await.expect("read");
+    let mut fresh = EipClient::connect(&addr).await.expect("connect");
+    assert_eq!(
+        value,
+        fresh.read_tag("DINT_ARRAY[4]").await.expect("plain read")
+    );
+    assert_eq!(client.schema_cache_metrics().successful_read_recoveries, 1);
+}
+
+#[tokio::test]
 async fn simulated_plc_get_tag_attributes_known_tag() {
     let sim = SimulatedPlc::start().await;
     let addr = format!("{}", sim.address);

@@ -1320,7 +1320,9 @@ fn build_value_response(
             let start = element_index.unwrap_or(0);
             let count = requested_count.max(1);
             // A packed BOOL[] is addressed by DWORD index. An index past the
-            // end answers general status 0x05, as a CompactLogix 5380 does.
+            // end answers general status 0x05: captured on a CompactLogix 5380
+            // for a BOOL[] read as an ordinary element, assumed the same for
+            // ordinary arrays.
             let is_packed_bool = matches!(items.first(), Some(TagValue::Bool(_)));
             let in_range = if is_packed_bool {
                 start * 32 < items.len()
