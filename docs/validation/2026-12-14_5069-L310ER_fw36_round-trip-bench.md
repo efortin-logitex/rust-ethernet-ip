@@ -1,4 +1,4 @@
-# 2026-12-14 Real-Hardware Validation — 5069-L310ER firmware 36: CIP round trips per call
+# 2026-12-14 Real-Hardware Validation - 5069-L310ER firmware 36: CIP round trips per call
 
 ## Target
 
@@ -30,10 +30,10 @@ call. Tag names are generic descriptions of the controller's tags.
 
 | Call | Before RTT | After RTT | Before p50 / p95 ms | After p50 / p95 ms |
 |---|---:|---:|---:|---:|
-| `read_array_range` REAL[≥128], 100 elements | 14 | **1** | 8.15 / 9.35 | **0.58 / 0.65** |
-| `read_array_range` REAL[≥128], 128 elements | 17 | **2** | 9.47 / 12.53 | **1.11 / 1.52** |
-| `read_array_range` DINT[≥20], 20 elements | 4 | **1** | 1.93 / 2.56 | **0.53 / 0.63** |
-| `read_array_range` program DINT[≥64], 64 elements | 9 | **1** | 4.97 / 6.31 | **0.56 / 0.88** |
+| `read_array_range` REAL[>=128], 100 elements | 14 | **1** | 8.15 / 9.35 | **0.58 / 0.65** |
+| `read_array_range` REAL[>=128], 128 elements | 17 | **2** | 9.47 / 12.53 | **1.11 / 1.52** |
+| `read_array_range` DINT[>=20], 20 elements | 4 | **1** | 1.93 / 2.56 | **0.53 / 0.63** |
+| `read_array_range` program DINT[>=64], 64 elements | 9 | **1** | 4.97 / 6.31 | **0.56 / 0.88** |
 | `read_tag` scalar DINT | 1 | 1 | 0.57 / 1.09 | 0.53 / 0.81 |
 | `read_tag` array element, cold / warm | 2 / 1 | 2 / 1 | 1.10 / 0.55 (p50) | 1.05 / 0.52 (p50) |
 | `read_tag` UDT member array element, cold / warm | 2 / 1 | 2 / 1 | 1.30 / 1.13 (p50) | 1.10 / 0.55 (p50) |
