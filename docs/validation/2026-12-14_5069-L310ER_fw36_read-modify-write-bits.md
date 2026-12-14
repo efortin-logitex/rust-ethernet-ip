@@ -56,6 +56,22 @@ only the mask size, which is why the client keeps its type-checking read.
 The client never recorded `0x4E` as unsupported, so every bit write above went
 through `0x4E`.
 
+## Other Path Shapes
+
+A program-scope tag of a user-defined type with a DINT member and a
+`BOOL[32]` member (`Program:<program>.<udt tag>`), all zero at the start:
+
+| Call | Value before -> after | Expected |
+|---|---|---|
+| `write_tag("<udt>.<dint member>.7", true)` | `0x00000000` -> `0x00000080` | yes |
+| `write_tag("<udt>.<dint member>.7", false)` | `0x00000080` -> `0x00000000` | yes |
+| `write_tag("<udt>.<bool[32] member>[3]", true)` | bits `0x00000000` -> `0x00000008` | yes |
+| `write_tag("<udt>.<bool[32] member>[3]", false)` | `0x00000008` -> `0x00000000` | yes |
+
+The DINT member was unchanged by the BOOL member writes, `0x4E` was never
+refused, and every value was back to zero at the end. A bit of a DINT array
+element (`<dint array>[2].5`) is covered by a simulator test only.
+
 ## Not Covered
 
 - Atomicity against a program writing the same word between the read and the
