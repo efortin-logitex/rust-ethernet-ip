@@ -25,6 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Reads of a tag larger than one reply now start with Read Tag Fragmented
+  (`0x52`) once the tag is known to need it. A plain Read Tag of such a
+  structure only answers Partial Transfer without data; the first read learns
+  the tag from that reply, and later reads skip it (a 1,308-byte UDT drops
+  from 4 CIP round trips to 3, measured on hardware). The knowledge follows
+  the schema generation, and a remembered tag that now fits in one reply is
+  read correctly and forgotten.
+
 - `read_array_range` reads the range with Read Tag Fragmented (`0x52`)
   addressed at the start element, instead of a one-element type probe followed
   by eight-element chunks. The element type comes back in every reply and each

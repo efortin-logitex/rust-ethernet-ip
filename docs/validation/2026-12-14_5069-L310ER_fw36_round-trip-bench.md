@@ -86,6 +86,21 @@ matched the routed read byte for byte, and a range read of an unknown tag
 returned the controller's own `0x04` (reply `D2 00 04 01 00 00` to the direct
 retry) as an error.
 
+## Large Structures Remembered
+
+A plain Read Tag of the 1,308-byte UDT answers Partial Transfer without data,
+so every read cost one dry round trip before the three `0x52` fragments. With
+the tag remembered after its first such reply (same build plus that change,
+30 calls each, route `[1,0]`):
+
+| Call | Cold RTT | Warm RTT | Warm p50 / p95 ms |
+|---|---:|---:|---:|
+| `read_tag` whole 1,308-byte UDT | 4 | **3** | 1.79 / 2.56 |
+
+Cold calls follow `refresh_schema()`, which forgets remembered tags by design.
+`examples/fragmented_read_check.rs` still reports the read byte-identical to a
+raw `0x52` reassembly, with boundary elements equal to member reads.
+
 ## Anomalies and Interpretation
 
 - The eight-element chunk size in the former `read_array_in_chunks` came from

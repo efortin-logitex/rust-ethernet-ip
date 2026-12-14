@@ -206,6 +206,64 @@ async fn simulated_plc_large_udt_read_reassembles_fragments_byte_exact() {
 }
 
 #[tokio::test]
+async fn large_structure_reads_skip_the_dry_read_tag_after_the_first() {
+    // The first read learns from the data-less 0x06 reply that the tag needs
+    // Read Tag Fragmented; later reads go straight to 0x52 (3 fragments).
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+
+    let mut expected = 0xC1AFu16.to_le_bytes().to_vec();
+    expected.extend((0..1308usize).map(|index| (index % 251) as u8));
+    let mut trips = Vec::new();
+    for _ in 0..3 {
+        let before = sim.send_rr_count();
+        let value = client.read_tag("LARGE_UDT").await.expect("read large UDT");
+        trips.push(sim.send_rr_count() - before);
+        let PlcValue::Udt(udt) = value else {
+            panic!("expected a UDT value");
+        };
+        assert!(udt.data == expected, "byte-exact on every read");
+    }
+    assert_eq!(trips, vec![4, 3, 3]);
+
+    client.refresh_schema().await;
+    let before = sim.send_rr_count();
+    client
+        .read_tag("LARGE_UDT")
+        .await
+        .expect("read after refresh");
+    assert_eq!(
+        sim.send_rr_count() - before,
+        4,
+        "refresh forgets large tags"
+    );
+}
+
+#[tokio::test]
+async fn remembered_large_tag_that_shrank_reads_correctly_and_is_forgotten() {
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    client.read_tag("LARGE_UDT").await.expect("learn large tag");
+
+    sim.replace_with_structure("LARGE_UDT", 0x1234, vec![7, 8, 9, 10]);
+    let mut trips = Vec::new();
+    for _ in 0..2 {
+        let before = sim.send_rr_count();
+        let value = client.read_tag("LARGE_UDT").await.expect("read small UDT");
+        trips.push(sim.send_rr_count() - before);
+        let PlcValue::Udt(udt) = value else {
+            panic!("expected a UDT value");
+        };
+        assert_eq!(udt.data, vec![0x34, 0x12, 7, 8, 9, 10]);
+    }
+    // One Read Tag Fragmented that completes at once, then plain Read Tag again.
+    assert_eq!(trips, vec![1, 1]);
+    assert_eq!(sim.read_count("LARGE_UDT"), 4 + 1 + 1);
+}
+
+#[tokio::test]
 async fn simulated_plc_batch_string_write_read_round_trip() {
     let sim = SimulatedPlc::start().await;
     let addr = format!("{}", sim.address);

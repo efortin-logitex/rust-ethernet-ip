@@ -564,6 +564,8 @@ pub struct EipClient {
     udt_manager_generation: Arc<AtomicU64>,
     /// SHARED ON CLONE: generation-scoped packed-BOOL/non-BOOL classifications.
     array_type_cache: Arc<StdMutex<HashMap<String, ArrayTypeCacheEntry>>>,
+    /// SHARED ON CLONE: generation-scoped tag paths known to need Read Tag Fragmented.
+    fragmented_tags: Arc<StdMutex<HashMap<String, u64>>>,
     /// SHARED ON CLONE: route-path mutations must be visible through later registry lookups.
     route_path: Arc<StdMutex<Option<RoutePath>>>,
     /// SHARED ON CLONE: max packet size is cheap scalar state and may be configured through FFI.
@@ -598,6 +600,7 @@ impl std::fmt::Debug for EipClient {
             .field("udt_manager", &"<udt_manager>")
             .field("schema_generation", &self.schema_generation())
             .field("array_type_cache", &"<array_type_cache>")
+            .field("fragmented_tags", &"<fragmented_tags>")
             .field("subscriptions", &"<subscriptions>")
             .field("tag_groups", &"<tag_groups>")
             .finish()
@@ -637,6 +640,7 @@ impl EipClient {
             tag_manager_generation: Arc::new(AtomicU64::new(1)),
             udt_manager_generation: Arc::new(AtomicU64::new(1)),
             array_type_cache: Arc::new(StdMutex::new(HashMap::new())),
+            fragmented_tags: Arc::new(StdMutex::new(HashMap::new())),
             route_path: Arc::new(StdMutex::new(None)),
             max_packet_size: Arc::new(AtomicU32::new(4000)),
             last_activity: Arc::new(Mutex::new(Instant::now())),
@@ -680,6 +684,7 @@ impl EipClient {
             tag_manager_generation: Arc::new(AtomicU64::new(1)),
             udt_manager_generation: Arc::new(AtomicU64::new(1)),
             array_type_cache: Arc::new(StdMutex::new(HashMap::new())),
+            fragmented_tags: Arc::new(StdMutex::new(HashMap::new())),
             route_path: Arc::new(StdMutex::new(None)),
             max_packet_size: Arc::new(AtomicU32::new(4000)),
             last_activity: Arc::new(Mutex::new(Instant::now())),
@@ -1122,7 +1127,68 @@ impl EipClient {
         self.tag_manager_generation.store(0, Ordering::Release);
         self.udt_manager_generation.store(0, Ordering::Release);
         self.clear_array_type_cache();
+        self.fragmented_tags
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         generation
+    }
+
+    /// True when `tag_path` answered a plain Read Tag with a data-less Partial
+    /// Transfer in the current generation, so reads can start with `0x52`.
+    fn is_known_fragmented(&self, tag_path: &str) -> bool {
+        let generation = self.schema_generation();
+        self.fragmented_tags
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(tag_path)
+            .is_some_and(|stamp| *stamp == generation)
+    }
+
+    fn remember_fragmented_at_generation(&self, tag_path: &str, generation: u64) {
+        let mut tags = self
+            .fragmented_tags
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.schema_generation() == generation {
+            tags.insert(tag_path.to_string(), generation);
+        }
+    }
+
+    fn forget_fragmented(&self, tag_path: &str) {
+        self.fragmented_tags
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(tag_path);
+    }
+
+    /// Reads a tag already known to exceed one reply straight with Read Tag
+    /// Fragmented, sparing the plain Read Tag that would only answer `0x06`.
+    ///
+    /// Returns `None` when the tag is not known to be large. When the tag now
+    /// fits in one reply it is forgotten; a packed BOOL DWORD in that reply
+    /// means the path changed meaning and is reported as a type mismatch, so
+    /// the caller's schema recovery applies as it would to a plain read.
+    async fn read_remembered_fragmented(
+        &mut self,
+        tag_path: &str,
+    ) -> crate::error::Result<Option<PlcValue>> {
+        if !self.is_known_fragmented(tag_path) {
+            return Ok(None);
+        }
+        let (reassembled, fragments) = self.read_tag_fragmented_bytes(tag_path).await?;
+        if fragments == 1 {
+            self.forget_fragmented(tag_path);
+            if reassembled.len() >= 2
+                && u16::from_le_bytes([reassembled[0], reassembled[1]]) == values::BOOL_ARRAY_DWORD
+            {
+                return Err(EtherNetIpError::DataTypeMismatch {
+                    expected: "structure larger than one reply".to_string(),
+                    actual: "packed BOOL array DWORD".to_string(),
+                });
+            }
+        }
+        self.decode_type_prefixed_value(&reassembled).map(Some)
     }
 
     /// Advances the shared schema generation and clears every schema-derived cache.
@@ -1575,11 +1641,16 @@ impl EipClient {
     }
 
     async fn read_tag_direct(&mut self, tag_name: &str) -> crate::error::Result<PlcValue> {
+        if let Some(value) = self.read_remembered_fragmented(tag_name).await? {
+            return Ok(value);
+        }
+        let generation = self.schema_generation();
         let response = self
             .send_cip_request(&self.build_read_request(tag_name)?)
             .await?;
         let cip_data = self.extract_cip_from_response(&response)?;
         if cip_data.get(2).copied() == Some(CIP_STATUS_PARTIAL_TRANSFER) {
+            self.remember_fragmented_at_generation(tag_name, generation);
             return self.read_tag_fragmented(tag_name).await;
         }
         if let Some((array_path, _)) = self.parse_final_array_element_access(tag_name)
@@ -1605,6 +1676,17 @@ impl EipClient {
     /// be identical on every later fragment, and never counted in the offset.
     /// Captured on a CompactLogix 5380: see `docs/agents/notes/cip-framing.md`.
     async fn read_tag_fragmented(&mut self, tag_name: &str) -> crate::error::Result<PlcValue> {
+        let (reassembled, _) = self.read_tag_fragmented_bytes(tag_name).await?;
+        self.decode_type_prefixed_value(&reassembled)
+    }
+
+    /// Read Tag Fragmented loop: the type prefix followed by every data byte,
+    /// and the number of replies it took.
+    async fn read_tag_fragmented_bytes(
+        &mut self,
+        tag_name: &str,
+    ) -> crate::error::Result<(Vec<u8>, usize)> {
+        let mut fragments = 0usize;
         let mut offset = 0u32;
         let mut reassembled = Vec::new();
         let mut type_prefix: Option<Vec<u8>> = None;
@@ -1615,6 +1697,7 @@ impl EipClient {
             let cip_data = self.extract_unconnected_data_item(&response)?;
             let (status, fragment) = self.parse_read_fragmented_response(&cip_data)?;
             let (prefix, data) = Self::split_fragment_type_prefix(fragment)?;
+            fragments += 1;
 
             match &type_prefix {
                 None => {
@@ -1645,7 +1728,7 @@ impl EipClient {
             }
         }
 
-        self.decode_type_prefixed_value(&reassembled)
+        Ok((reassembled, fragments))
     }
 
     /// Splits one Read Tag Fragmented reply payload into its abbreviated type
@@ -1935,6 +2018,12 @@ impl EipClient {
                 .await;
         }
 
+        let element_path = format!("{base_array_name}[{index}]");
+        if let Some(value) = self.read_remembered_fragmented(&element_path).await? {
+            return Ok(value);
+        }
+        let generation = self.schema_generation();
+
         // Use element addressing to read directly from the specified index
         // Reference: 1756-PM020, Pages 815-837 (Reading Array Element - Full Message)
         let request = self.build_read_array_request(base_array_name, index, 1);
@@ -1946,9 +2035,8 @@ impl EipClient {
         // packet) comes back as Partial Transfer; reassemble it via the fragmented read path,
         // mirroring read_tag_direct.
         if cip_data.get(2).copied() == Some(CIP_STATUS_PARTIAL_TRANSFER) {
-            return self
-                .read_tag_fragmented(&format!("{base_array_name}[{index}]"))
-                .await;
+            self.remember_fragmented_at_generation(&element_path, generation);
+            return self.read_tag_fragmented(&element_path).await;
         }
 
         // Check for errors (including extended errors)
