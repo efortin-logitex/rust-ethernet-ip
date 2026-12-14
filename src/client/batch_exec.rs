@@ -573,6 +573,24 @@ impl EipClient {
                 };
             }
 
+            // A controller without Read Modify Write Tag refuses it with 0x08
+            // and writes nothing, so the operation is safe to send again; it
+            // then takes the whole-DWORD path.
+            if operation.service_request.first() == Some(&super::READ_MODIFY_WRITE_TAG)
+                && matches!(
+                    &result,
+                    Err(BatchError::CipError { status, .. })
+                        if *status == super::CIP_STATUS_SERVICE_NOT_SUPPORTED
+                )
+                && let BatchOperation::Write { tag_name, value } = &operation.operation
+            {
+                self.mark_read_modify_write_unsupported();
+                result = match self.write_tag(tag_name, value.clone()).await {
+                    Ok(()) => Ok(None),
+                    Err(error) => Err(BatchError::Other(error.to_string())),
+                };
+            }
+
             results.push(BatchResult {
                 operation: operation.operation.clone(),
                 result,
@@ -581,6 +599,41 @@ impl EipClient {
         }
 
         Ok(results)
+    }
+
+    /// One batched packed BOOL element write. The DWORD's type was checked by a
+    /// read earlier in this batch. With Read Modify Write Tag the request
+    /// changes only this bit in the controller, so concurrent changes to the
+    /// DWORD's other bits are kept; without it, the whole DWORD computed for
+    /// the batch so far is written.
+    fn packed_bool_write_request(
+        &self,
+        base_name: &str,
+        dword_index: u32,
+        bit_index: u32,
+        bit_value: bool,
+        dword: u32,
+    ) -> crate::error::Result<Vec<u8>> {
+        if self.read_modify_write_supported() {
+            let bit = 1u32 << bit_index;
+            let (or_mask, and_mask) = if bit_value {
+                (bit, u32::MAX)
+            } else {
+                (0, !bit)
+            };
+            return Ok(Self::read_modify_write_request(
+                self.build_read_array_request(base_name, dword_index, 1),
+                or_mask,
+                and_mask,
+            ));
+        }
+        self.build_write_array_request_with_index(
+            base_name,
+            dword_index,
+            1,
+            values::BOOL_ARRAY_DWORD,
+            &dword.to_le_bytes(),
+        )
     }
 
     /// Builds a CIP Multiple Service Packet request
@@ -683,12 +736,12 @@ impl EipClient {
                             dword &= !(1u32 << bit_index);
                         }
                         pending_dwords.insert(pending_key, dword);
-                        let request = self.build_write_array_request_with_index(
+                        let request = self.packed_bool_write_request(
                             &base_name,
                             dword_index,
-                            1,
-                            values::BOOL_ARRAY_DWORD,
-                            &dword.to_le_bytes(),
+                            bit_index,
+                            *bit_value,
+                            dword,
                         )?;
                         return Ok((request, Some(classification)));
                     }
@@ -740,12 +793,12 @@ impl EipClient {
                     }
                     pending_dwords.insert(pending_key, dword);
 
-                    let request = self.build_write_array_request_with_index(
+                    let request = self.packed_bool_write_request(
                         &base_name,
                         dword_index,
-                        1,
-                        values::BOOL_ARRAY_DWORD,
-                        &dword.to_le_bytes(),
+                        bit_index,
+                        *bit_value,
+                        dword,
                     )?;
                     return Ok((request, Some(classification)));
                 }

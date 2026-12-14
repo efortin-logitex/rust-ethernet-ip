@@ -1192,7 +1192,8 @@ async fn batch_bool_writes_to_the_same_dword_all_land() {
         assert!(result.result.is_ok(), "{result:?}");
     }
     // Kind probe plus one DWORD read per distinct DWORD (2), not one per bit;
-    // six writes, each carrying the cumulative DWORD.
+    // six writes (Read Modify Write Tag here; the whole-DWORD path is pinned by
+    // whole_dword_batch_bool_writes_build_on_each_other).
     assert_eq!(sim.read_count("BOOL_ARRAY"), 3);
     assert_eq!(sim.write_count("BOOL_ARRAY"), 6);
 
@@ -1274,6 +1275,120 @@ async fn batch_stops_after_a_failed_packet_when_continue_on_error_is_off() {
 
     assert!(result.is_err(), "{result:?}");
     assert_eq!(sim.write_count("DINT_TAG"), 0, "the write was not sent");
+}
+
+#[tokio::test]
+async fn batch_bool_write_keeps_a_bit_the_program_sets_meanwhile() {
+    // BOOL_ARRAY[i] starts true when i % 3 == 0, so element 2 starts false.
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    // Skip the kind probe; fire after the read that checks the DWORD's type.
+    sim.set_bit_after_read("BOOL_ARRAY", 1, 2);
+
+    let results = client
+        .execute_batch(&[BatchOperation::Write {
+            tag_name: "BOOL_ARRAY[4]".to_string(),
+            value: PlcValue::Bool(true),
+        }])
+        .await
+        .expect("batch");
+    assert!(results[0].result.is_ok(), "{:?}", results[0]);
+
+    client.refresh_schema().await;
+    for (index, expected) in [(2, true), (3, true), (4, true), (5, false)] {
+        assert_eq!(
+            client
+                .read_tag(&format!("BOOL_ARRAY[{index}]"))
+                .await
+                .expect("read back"),
+            PlcValue::Bool(expected),
+            "BOOL_ARRAY[{index}]"
+        );
+    }
+}
+
+#[tokio::test]
+async fn batch_bool_writes_fall_back_when_read_modify_write_is_unsupported() {
+    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
+        reject_read_modify_write: true,
+        ..SimBehavior::default()
+    })
+    .await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+
+    let writes = [(1, true), (2, true), (33, true), (36, false)];
+    let operations: Vec<BatchOperation> = writes
+        .iter()
+        .map(|&(index, value)| BatchOperation::Write {
+            tag_name: format!("BOOL_ARRAY[{index}]"),
+            value: PlcValue::Bool(value),
+        })
+        .collect();
+    for pass in 0..2 {
+        for result in client.execute_batch(&operations).await.expect("batch") {
+            assert!(result.result.is_ok(), "pass {pass}: {result:?}");
+        }
+    }
+
+    client.refresh_schema().await;
+    for index in 0..40u32 {
+        let expected = writes
+            .iter()
+            .find(|&&(written, _)| written == index)
+            .map_or(index % 3 == 0, |&(_, value)| value);
+        assert_eq!(
+            client
+                .read_tag(&format!("BOOL_ARRAY[{index}]"))
+                .await
+                .expect("read back"),
+            PlcValue::Bool(expected),
+            "BOOL_ARRAY[{index}]"
+        );
+    }
+}
+
+#[tokio::test]
+async fn whole_dword_batch_bool_writes_build_on_each_other() {
+    // Without 0x4E every bit write in a batch sends its whole DWORD, so each
+    // must carry the bits the earlier writes of the batch set.
+    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
+        reject_read_modify_write: true,
+        ..SimBehavior::default()
+    })
+    .await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    // Learn the refusal first, so the batch takes the whole-DWORD path at once.
+    client
+        .write_tag("BOOL_ARRAY[40]", PlcValue::Bool(true))
+        .await
+        .expect("single write");
+
+    // BOOL_ARRAY[i] starts true when i % 3 == 0: bits 1, 2 and 4 start false.
+    let operations: Vec<BatchOperation> = [1, 2, 4]
+        .iter()
+        .map(|index| BatchOperation::Write {
+            tag_name: format!("BOOL_ARRAY[{index}]"),
+            value: PlcValue::Bool(true),
+        })
+        .collect();
+    for result in client.execute_batch(&operations).await.expect("batch") {
+        assert!(result.result.is_ok(), "{result:?}");
+    }
+
+    for index in 0..32u32 {
+        let expected = index % 3 == 0 || [1, 2, 4].contains(&index);
+        assert_eq!(
+            client
+                .read_tag(&format!("BOOL_ARRAY[{index}]"))
+                .await
+                .expect("read back"),
+            PlcValue::Bool(expected),
+            "BOOL_ARRAY[{index}]"
+        );
+    }
 }
 
 #[tokio::test]

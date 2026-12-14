@@ -32,7 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of the same word between the read and the write. The read stays, because it
   is what refuses a bit write to a REAL: the controller applies `0x4E` masks
   to a REAL's bits too. Controllers without `0x4E` keep the whole-word write.
-  Batched BOOL writes are unchanged.
+  Batched packed BOOL element writes use `0x4E` the same way, after one read
+  per DWORD checks its type; a controller that refuses the service gets each
+  refused operation sent again individually as a whole-word write.
 
 - Reads of a tag larger than one reply now start with Read Tag Fragmented
   (`0x52`) once the tag is known to need it. A plain Read Tag of such a
