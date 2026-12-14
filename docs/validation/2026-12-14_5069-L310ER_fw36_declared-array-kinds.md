@@ -47,13 +47,23 @@ the same run show the same spread.
 
 ## Value Check
 
-All 64 elements of the `BOOL[64]`, read one by one with no declaration, with
-a packed-BOOL declaration and with a wrong ordinary declaration, matched the
-bits of a raw two-DWORD Read Tag. The wrong declaration produced one recorded
-type contradiction and one successful read recovery, and no wrong value.
-Every bit of the array was 0 during the run, so this check proves the
-recovery path but not the bit addressing; the bit addressing is pinned by
-simulator tests with a mixed bit pattern.
+The `BOOL[64]` held a known pattern written for this purpose on a test tag
+(`800000A3 C0000103`: ten bits set across both DWORDs, including bits 0, 31,
+32 and 63). All 64 elements were read one call each and again in one
+`execute_batch`, with no declaration, with a packed-BOOL declaration and with
+a wrong ordinary declaration. Every value matched the bits of a raw two-DWORD
+Read Tag.
+
+The wrong declaration recorded one type contradiction and one successful
+recovery for the single reads, and one per element (64) for the batch, with
+no wrong value. On this controller the batch case needs the client to accept
+a Multiple Service Packet reply with general status `0x1E` (embedded service
+error): without that fix the whole batch returns errors (never wrong values)
+instead of recovering.
+
+A `write_tag` of five elements with a wrong ordinary declaration wrote the
+packed DWORD correctly (`800000A3` read back raw), the write path having
+confirmed the kind with the controller.
 
 ## Not Covered
 
@@ -67,4 +77,4 @@ Not applicable: read-only.
 
 ## Verdict
 
-PASS. The packed-BOOL bit addressing on hardware awaits an array with bits set.
+PASS.
