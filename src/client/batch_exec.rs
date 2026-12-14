@@ -5,6 +5,8 @@ use crate::types::PlcValue;
 use std::collections::HashMap;
 use tokio::time::Instant;
 
+/// Multiple Service Packet general status when an embedded service failed.
+const CIP_STATUS_EMBEDDED_SERVICE_ERROR: u8 = 0x1E;
 /// Packed BOOL DWORDs already computed earlier in the same batch, keyed by
 /// array path (ASCII-lowercased: Logix names ignore case) and DWORD index.
 /// Later bit writes to the same DWORD build on this value instead of rereading
@@ -138,6 +140,23 @@ impl EipClient {
 
             match self.execute_operation_group(group).await {
                 Ok(mut group_results) => {
+                    // A packet can succeed as a whole while some of its
+                    // operations failed (general status 0x1E). Without
+                    // continue_on_error, that failure stops the batch before
+                    // any later packet is sent, as a failed packet does.
+                    if !self.batch_config.continue_on_error
+                        && let Some((operation, error)) = group_results.iter().find_map(|result| {
+                            result
+                                .result
+                                .as_ref()
+                                .err()
+                                .map(|error| (&result.operation, error))
+                        })
+                    {
+                        return Err(crate::error::EtherNetIpError::Protocol(format!(
+                            "Batch stopped after a failed operation ({operation:?}): {error}"
+                        )));
+                    }
                     all_results.append(&mut group_results);
                 }
                 Err(e) => {
@@ -796,15 +815,12 @@ impl EipClient {
             num_replies
         );
 
-        if general_status != 0x00 {
+        // 0x1E (embedded service error) means at least one embedded service
+        // failed; Logix still returns every embedded reply, so each operation
+        // gets its own result below. Any other general status fails the packet.
+        if general_status != 0x00 && general_status != CIP_STATUS_EMBEDDED_SERVICE_ERROR {
             return Err(crate::error::EtherNetIpError::Protocol(
-                self.describe_multiple_service_error(
-                    general_status,
-                    &operations
-                        .iter()
-                        .map(|prepared| prepared.operation.clone())
-                        .collect::<Vec<_>>(),
-                ),
+                Self::describe_multiple_service_error(general_status),
             ));
         }
 
