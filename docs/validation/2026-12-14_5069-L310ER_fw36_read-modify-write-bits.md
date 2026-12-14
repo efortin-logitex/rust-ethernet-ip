@@ -72,12 +72,24 @@ The DINT member was unchanged by the BOOL member writes, `0x4E` was never
 refused, and every value was back to zero at the end. A bit of a DINT array
 element (`<dint array>[2].5`) is covered by a simulator test only.
 
+## Batched Writes
+
+With batched packed BOOL writes also sent as `0x4E` (one read per DWORD kept
+as the type check), one `execute_batch` changed ten bits of the `BOOL[64]`
+across both DWORDs (bits 0, 1, 32, 33 and 63 cleared; 2, 3, 4, 34 and 35 set),
+and a second batch restored them. The controller accepted `0x4E` inside the
+Multiple Service Packet; the client never fell back to whole-DWORD writes.
+
+| Step | Expected | Read back raw |
+|---|---|---|
+| Change batch | `800000BC 4000010C` | `800000BC 4000010C` |
+| Restore batch | `800000A3 C0000103` | `800000A3 C0000103` |
+
 ## Not Covered
 
 - Atomicity against a program writing the same word between the read and the
   write: the test tags are not written by the program, so this is covered by
   simulator tests that change another bit between the two requests.
-- Batched BOOL writes: unchanged by this change.
 
 ## Restore Confirmation
 
