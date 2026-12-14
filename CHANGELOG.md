@@ -17,7 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   array first (6 round trips to 1 for five arrays, measured on hardware). Read
   replies are still type-checked, so a wrong declaration never returns wrong
   data: each read it affects takes the existing recovery path once, after
-  which the cache holds the controller's answer. Writes ignore declarations and confirm
+  which the cache holds the controller's answer. On a controller that answers
+  a packet with a failed service with `0x1E`, as a CompactLogix 5380 does, the
+  batch recovery needs the `0x1E` fix listed under Fixed. Writes ignore declarations and confirm
   the kind with the controller as before. Declarations are cleared by
   `refresh_schema()` and route changes, like the rest of the array-kind cache.
 

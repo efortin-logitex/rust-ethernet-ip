@@ -1999,7 +1999,8 @@ Sources used:
   trust declarations behind response type checks, writes keep probing.
 - Recorded CompactLogix 5380 firmware-36 round-trip measurements: a cold array
   element read drops from 2 to 1 round trips, a cold five-array batch from 6
-  to 1. Packed BOOL arrays were not measured on hardware.
+  to 1. A packed `BOOL[64]` element read drops from 2 to 1 and a mixed batch
+  from 3 to 1.
 
 Sources used:
 

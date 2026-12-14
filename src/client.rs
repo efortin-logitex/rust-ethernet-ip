@@ -121,6 +121,7 @@ struct ArrayTypeCacheEntry {
 /// Declaring the kind with [`EipClient::declare_array_kind`] spares the type
 /// probe a read otherwise sends on the first access to each array.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ArrayKind {
     /// A `BOOL[]` array, which Logix stores as packed 32-bit words (`0x00D3`).
     PackedBool,
@@ -1387,6 +1388,10 @@ impl EipClient {
             "cip error 0x16",
             "0x2107",
             "expected bool array dword",
+            // Any failed DWORD read under a packed BOOL classification (for
+            // example 0x06 from an array of large structures) can mean the
+            // classification is wrong; the recovery re-probes once.
+            "when reading bool array dword",
         ]
         .iter()
         .any(|marker| message.contains(marker))

@@ -849,6 +849,55 @@ async fn refresh_schema_clears_array_kind_declarations() {
 }
 
 #[tokio::test]
+async fn wrong_ordinary_declaration_recovers_on_an_index_past_the_dword_count() {
+    // BOOL_ARRAY has 64 elements, i.e. 2 DWORDs. Read as an ordinary array,
+    // element 39 is past the end and the controller answers 0x05.
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    client.declare_array_kind("BOOL_ARRAY", ArrayKind::Ordinary);
+
+    for _ in 0..2 {
+        assert_eq!(
+            client.read_tag("BOOL_ARRAY[39]").await.expect("read"),
+            PlcValue::Bool(true)
+        );
+    }
+    let metrics = client.schema_cache_metrics();
+    assert_eq!(metrics.datatype_contradictions, 1);
+    assert_eq!(metrics.successful_read_recoveries, 1);
+}
+
+#[tokio::test]
+async fn nested_bool_write_ignores_a_wrong_array_kind_declaration() {
+    // UDT_ARRAY[3].BOOL_NESTED[i] starts true when i % 3 == 0.
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    client.declare_array_kind("UDT_ARRAY[3].BOOL_NESTED", ArrayKind::Ordinary);
+
+    let before = sim.send_rr_count();
+    client
+        .write_tag("UDT_ARRAY[3].BOOL_NESTED[4]", PlcValue::Bool(true))
+        .await
+        .expect("nested write");
+    // Kind probe despite the declaration, DWORD read, DWORD write.
+    assert_eq!(sim.send_rr_count() - before, 3);
+
+    client.refresh_schema().await;
+    for (index, expected) in [(3, true), (4, true), (5, false), (6, true)] {
+        assert_eq!(
+            client
+                .read_tag(&format!("UDT_ARRAY[3].BOOL_NESTED[{index}]"))
+                .await
+                .expect("read back"),
+            PlcValue::Bool(expected),
+            "BOOL_NESTED[{index}]"
+        );
+    }
+}
+
+#[tokio::test]
 async fn simulated_plc_get_tag_attributes_known_tag() {
     let sim = SimulatedPlc::start().await;
     let addr = format!("{}", sim.address);

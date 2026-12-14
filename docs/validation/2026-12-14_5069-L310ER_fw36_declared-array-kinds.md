@@ -9,13 +9,18 @@
 | Topology | Direct Ethernet to the controller's embedded port, route `[1,0]` (CPU slot 0) |
 | Build | `declare_array_kind` branch (on top of the fragmented-read changes) |
 | Binding | Rust (`examples/round_trip_bench.rs`, release build) |
-| Access | Read-only. No tag was written. |
+| Access | Read-only, except the one write test described under Value Check, made on a dedicated test tag with the maintainer's authorization |
 
 ## Safety and Restore Plan
 
 Read-only reads against a controller running its production program, paused
-20 s after every 150 requests; the two runs were sequential. Nothing to
-restore.
+20 s after every 150 requests; the two runs were sequential.
+
+The single write test (see Value Check) was authorized by the maintainer and
+ran only on a dedicated controller-scope `BOOL[64]` created for these tests
+and unused by the program. Its starting DWORDs were captured raw
+(`00000000 00000000`, stable over 2 s), and every written bit was written back
+to its starting value and confirmed raw at the end of the run.
 
 ## Method
 
@@ -65,15 +70,25 @@ A `write_tag` of five elements with a wrong ordinary declaration wrote the
 packed DWORD correctly (`800000A3` read back raw), the write path having
 confirmed the kind with the controller.
 
+The value check read element 0 first, which a wrong ordinary declaration
+reads as DWORD 0 and recovers from. A later read-only capture checked the
+other case: read as an ordinary element, an index past the DWORD count (2
+and 34 on this `BOOL[64]`) answers general status `0x05`, while index 1
+answers a `0xD3` DWORD. The client treats `0x05` as possible schema drift,
+so that read recovers too; the simulator now answers `0x05` the same way and
+a test pins a first read at index 39.
+
 ## Not Covered
 
-- Writes: not exercised (read-only session). By design writes ignore
-  declarations; simulator tests pin that a wrongly declared packed BOOL array
-  still gets its probe and its DWORD read-modify-write.
+- Writes beyond the one test above. By design writes ignore declarations;
+  simulator tests pin that a wrongly declared packed BOOL array still gets its
+  probe and its DWORD read-modify-write, for a top-level array and for an
+  array inside a structure.
 
 ## Restore Confirmation
 
-Not applicable: read-only.
+The write test restored every bit it changed; the raw read at the end
+returned the starting DWORDs.
 
 ## Verdict
 
