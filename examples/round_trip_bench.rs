@@ -273,8 +273,9 @@ async fn main() -> Result<(), BoxError> {
     }
     if let Ok(ranges) = env::var("BENCH_RANGE") {
         for spec in ranges.split(';').filter(|spec| !spec.is_empty()) {
-            let parts: Vec<&str> = spec.split(':').collect();
-            let [name, start, count] = parts.as_slice() else {
+            // Split from the right: program-scoped names contain ':' themselves.
+            let parts: Vec<&str> = spec.rsplitn(3, ':').collect();
+            let [count, start, name] = parts.as_slice() else {
                 return Err(format!("BENCH_RANGE entry '{spec}' is not name:start:count").into());
             };
             let call = Call::Range(name.to_string(), start.parse()?, count.parse()?);

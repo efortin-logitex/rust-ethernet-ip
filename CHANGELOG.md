@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `read_array_range` reads the range with Read Tag Fragmented (`0x52`)
+  addressed at the start element, instead of a one-element type probe followed
+  by eight-element chunks. The element type comes back in every reply and each
+  round trip carries a full reply (492 data bytes on a CompactLogix 5380): a
+  100-element REAL range drops from 14 CIP round trips to 1, measured on
+  hardware. Results and errors for supported element types are unchanged;
+  structure and packed BOOL arrays are still rejected.
+
 ### Fixed
 
 - Fixed corrupted data from reads of tags larger than one reply (UDTs and
