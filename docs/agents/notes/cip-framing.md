@@ -63,3 +63,27 @@ so a check of length, or of members away from the boundaries, cannot detect it.
 If a firmware ever omits the repeated prefix, the prefix check fails the read
 closed rather than returning shifted data. The
 test simulator models this format; keep it in step with any new capture.
+
+## Read Modify Write Tag (`0x4E`) does not check the data type
+
+Request: `[0x4E][path words][path][mask size: UINT][OR mask][AND mask]`; the
+controller sets the OR bits, keeps only the AND bits, and answers `CE 00 00 00`.
+Captured on a CompactLogix 5380 (5069-L310ER, firmware 36), route `[1,0]`:
+
+- It works on a DINT, an INT, a SINT and on one packed DWORD of a `BOOL[]`
+  addressed by element (element index = DWORD index).
+- A mask size larger than the target's size is refused with general status
+  `0x03` and nothing changes. A smaller one is accepted and applies to the low
+  bytes.
+- **The data type is not checked: a 4-byte mask on a REAL changes the float's
+  bits** (`0.0` became `3e-45`). On a BOOL, a 1-byte mask is accepted but only
+  bit 0 has an effect.
+
+Bit writes therefore keep the read that checks the target is a DINT (or a
+packed BOOL DWORD) and use `0x4E` only for the write, which makes the write
+atomic against concurrent changes to other bits of the same word. Skipping
+that read on the strength of a cached type would let a stale cache flip bits
+of a REAL. A controller that answers `0x08` (service not supported) gets the
+older whole-word write, and the client remembers that answer; no other error
+falls back, so a failed write is never sent twice. The test simulator models
+this behaviour, REAL included.

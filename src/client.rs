@@ -48,6 +48,10 @@ const CIP_STATUS_PARTIAL_TRANSFER: u8 = 0x06;
 /// General status a CompactLogix 5380 returns in a `0xD2` reply when it
 /// refuses an Unconnected Send without a route path.
 const CIP_STATUS_UNCONNECTED_SEND_REFUSED: u8 = 0x01;
+/// Read Modify Write Tag service (1756-PM020): applies OR and AND masks to a
+/// tag in the controller, in one request.
+const READ_MODIFY_WRITE_TAG: u8 = 0x4E;
+const CIP_STATUS_SERVICE_NOT_SUPPORTED: u8 = 0x08;
 
 #[derive(Debug)]
 struct TagListPage {
@@ -566,6 +570,9 @@ pub struct EipClient {
     array_type_cache: Arc<StdMutex<HashMap<String, ArrayTypeCacheEntry>>>,
     /// SHARED ON CLONE: generation-scoped tag paths known to need Read Tag Fragmented.
     fragmented_tags: Arc<StdMutex<HashMap<String, u64>>>,
+    /// SHARED ON CLONE: set once the controller refused Read Modify Write Tag
+    /// (0x4E) as unsupported; bit writes then write the whole word instead.
+    read_modify_write_unsupported: Arc<AtomicBool>,
     /// SHARED ON CLONE: route-path mutations must be visible through later registry lookups.
     route_path: Arc<StdMutex<Option<RoutePath>>>,
     /// SHARED ON CLONE: max packet size is cheap scalar state and may be configured through FFI.
@@ -601,6 +608,10 @@ impl std::fmt::Debug for EipClient {
             .field("schema_generation", &self.schema_generation())
             .field("array_type_cache", &"<array_type_cache>")
             .field("fragmented_tags", &"<fragmented_tags>")
+            .field(
+                "read_modify_write_unsupported",
+                &self.read_modify_write_unsupported.load(Ordering::Relaxed),
+            )
             .field("subscriptions", &"<subscriptions>")
             .field("tag_groups", &"<tag_groups>")
             .finish()
@@ -641,6 +652,7 @@ impl EipClient {
             udt_manager_generation: Arc::new(AtomicU64::new(1)),
             array_type_cache: Arc::new(StdMutex::new(HashMap::new())),
             fragmented_tags: Arc::new(StdMutex::new(HashMap::new())),
+            read_modify_write_unsupported: Arc::new(AtomicBool::new(false)),
             route_path: Arc::new(StdMutex::new(None)),
             max_packet_size: Arc::new(AtomicU32::new(4000)),
             last_activity: Arc::new(Mutex::new(Instant::now())),
@@ -685,6 +697,7 @@ impl EipClient {
             udt_manager_generation: Arc::new(AtomicU64::new(1)),
             array_type_cache: Arc::new(StdMutex::new(HashMap::new())),
             fragmented_tags: Arc::new(StdMutex::new(HashMap::new())),
+            read_modify_write_unsupported: Arc::new(AtomicBool::new(false)),
             route_path: Arc::new(StdMutex::new(None)),
             max_packet_size: Arc::new(AtomicU32::new(4000)),
             last_activity: Arc::new(Mutex::new(Instant::now())),
@@ -1821,11 +1834,22 @@ impl EipClient {
                 "bit_index must be 0..32 for DINT bit access".to_string(),
             ));
         }
-        // Logix cannot write a single bit of an atomic tag over CIP, so emulate
-        // it with a read-modify-write of the parent word. Note: this is not
-        // atomic across concurrent writers to the same word.
+        // The read checks the type: the controller applies 0x4E masks to any
+        // tag of the mask's size, REAL included, so it must only reach a DINT.
+        // The bit itself is then changed in the controller with Read Modify
+        // Write Tag, so a concurrent change to another bit of the word is kept.
         match self.read_tag_direct(tag_base).await? {
             PlcValue::Dint(current) => {
+                let bit = 1u32 << bit_index;
+                let (or_mask, and_mask) = if value { (bit, u32::MAX) } else { (0, !bit) };
+                if self
+                    .send_read_modify_write(self.build_read_request(tag_base)?, or_mask, and_mask)
+                    .await?
+                {
+                    return Ok(());
+                }
+                // Without 0x4E, write the whole word: not atomic against a
+                // concurrent writer to another bit of the same word.
                 let mask = 1i32 << bit_index;
                 let updated = if value {
                     current | mask
@@ -2351,6 +2375,38 @@ impl EipClient {
     /// provides this guarantee in safe Rust; FFI callers are protected by the global mutex).
     ///
     /// Reference: 1756-PM020, Page 797-811 (BOOL Array Access)
+    /// Sends Read Modify Write Tag (0x4E) with 32-bit OR and AND masks to the
+    /// path of `read_request`, a one-element Read Tag request for a 4-byte
+    /// target. Returns `Ok(false)`, with nothing written, when the controller
+    /// does not support the service; that answer is remembered.
+    async fn send_read_modify_write(
+        &mut self,
+        mut read_request: Vec<u8>,
+        or_mask: u32,
+        and_mask: u32,
+    ) -> crate::error::Result<bool> {
+        if self.read_modify_write_unsupported.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        // [0x4C][path words][path][element count: UINT] becomes
+        // [0x4E][path words][path][mask size: UINT][OR mask][AND mask].
+        read_request.truncate(read_request.len().saturating_sub(2));
+        read_request[0] = READ_MODIFY_WRITE_TAG;
+        read_request.extend_from_slice(&4u16.to_le_bytes());
+        read_request.extend_from_slice(&or_mask.to_le_bytes());
+        read_request.extend_from_slice(&and_mask.to_le_bytes());
+
+        let response = self.send_cip_request(&read_request).await?;
+        let cip_data = self.extract_cip_from_response(&response)?;
+        if cip_data.get(2).copied() == Some(CIP_STATUS_SERVICE_NOT_SUPPORTED) {
+            self.read_modify_write_unsupported
+                .store(true, Ordering::Relaxed);
+            return Ok(false);
+        }
+        self.check_cip_error(&cip_data)?;
+        Ok(true)
+    }
+
     async fn write_bool_array_element_workaround(
         &mut self,
         base_array_name: &str,
@@ -2425,7 +2481,27 @@ impl EipClient {
             bool_value
         );
 
-        // Write the DWORD back
+        // The DWORD read above confirmed the packed BOOL type; change only the
+        // bit in the controller so concurrent changes to other bits are kept.
+        let bit = 1u32 << bit_index;
+        let (or_mask, and_mask) = if bool_value {
+            (bit, u32::MAX)
+        } else {
+            (0, !bit)
+        };
+        if self
+            .send_read_modify_write(
+                self.build_read_array_request(base_array_name, dword_index, 1),
+                or_mask,
+                and_mask,
+            )
+            .await?
+        {
+            tracing::info!("BOOL array element write completed with Read Modify Write Tag");
+            return Ok(());
+        }
+
+        // Without 0x4E, write the DWORD back (not atomic against other writers).
         let write_request = self.build_write_array_request_with_index(
             base_array_name,
             dword_index,

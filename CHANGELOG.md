@@ -25,6 +25,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Bit writes to a DINT (`Tag.5`, `write_bit`) and element writes to a packed
+  `BOOL[]` now change the bit in the controller with Read Modify Write Tag
+  (`0x4E`) instead of writing back the whole 32-bit word that was read. The
+  write no longer erases a change the controller program makes to another bit
+  of the same word between the read and the write. The read stays, because it
+  is what refuses a bit write to a REAL: the controller applies `0x4E` masks
+  to a REAL's bits too. Controllers without `0x4E` keep the whole-word write.
+  Batched BOOL writes are unchanged.
+
 - Reads of a tag larger than one reply now start with Read Tag Fragmented
   (`0x52`) once the tag is known to need it. A plain Read Tag of such a
   structure only answers Partial Transfer without data; the first read learns
