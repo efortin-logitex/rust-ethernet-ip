@@ -25,6 +25,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Made the application-level dependencies optional, behind default features,
+  so a library that only needs the client can set `default-features = false`:
+  `tracing-init` (`init_tracing`, `try_init_tracing`, `tracing-subscriber`),
+  `config-file` (`ProductionConfig::from_file` and `to_file`, `toml`) and
+  `build-info` (git and build metadata in `version`, `vergen` and the `git`
+  CLI at build time). With the default features the API is unchanged.
+- Replaced the `regex` crate in tag name validation with a hand-written
+  matcher. It accepts the same names, except that array indexes must now use
+  ASCII digits (the former `\d` also accepted other Unicode decimal digits).
 - Bit writes to a DINT (`Tag.5`, `write_bit`) and element writes to a packed
   `BOOL[]` now change the bit in the controller with Read Modify Write Tag
   (`0x4E`) instead of writing back the whole 32-bit word that was read. The
