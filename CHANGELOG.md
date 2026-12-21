@@ -34,7 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to a REAL's bits too. Controllers without `0x4E` keep the whole-word write.
   Batched packed BOOL element writes use `0x4E` the same way, after one read
   per DWORD checks its type; a controller that refuses the service gets each
-  refused operation sent again individually as a whole-word write.
+  refused operation sent again individually as a whole-word write. Each
+  `0x4E` request carries only its own bit, so writes to the same DWORD share
+  a packet again: a batch that sets k bits of one word costs one read and one
+  packet. The dependent, one-per-packet whole-word path listed under Fixed
+  applies only once the controller is known to refuse `0x4E`.
 
 - Reads of a tag larger than one reply now start with Read Tag Fragmented
   (`0x52`) once the tag is known to need it. A plain Read Tag of such a
@@ -78,14 +82,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `BOOL[]` that share one 32-bit word were written in the same batch. Each
   write read the word from the controller before the batch ran, set its own
   bit, and wrote the whole word back, so only the last write to each word
-  survived. Later writes to the same word now build on the value computed for
-  the earlier ones, which also spares their controller read. Array names are
-  compared without case, as Logix does. Writes to other tags in between keep
-  that value. A write that overlaps the array in the same batch (the array
-  itself, one of its elements, or a structure that contains it) cannot be
-  combined with it: later bit writes to that array start again from the
-  controller's value, so such a batch can still lose bits; write the
-  overlapping value in a separate call.
+  survived. A write whose word an earlier write of the batch may change (a
+  bit write to the same word, or a write to the array, one of its elements,
+  or a structure that contains it) is now sent in a later packet than that
+  write, and its word is built when it is sent: from the value the controller
+  accepted, or from a fresh controller read when the earlier write failed. A
+  bit the controller rejected is never written by a later operation, and each
+  operation keeps its own result. Array names are compared without case, as
+  Logix does. A batch that sets k bits of one word costs one controller read
+  and k packets.
 
 - Fixed `execute_batch` failing every operation of a batch when only some of
   them failed on a Logix controller. The controller answers such a Multiple
