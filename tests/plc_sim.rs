@@ -108,6 +108,9 @@ pub struct SimBehavior {
     pub count_reads_as_dint_tags: Vec<String>,
     /// Tags that should fail WRITE requests with CIP status 0x04.
     pub fail_write_tags: Vec<String>,
+    /// Tags that should fail WRITE requests with CIP status 0x04 on specific
+    /// per-tag write counts, before changing the tag.
+    pub fail_write_once_on_counts: Vec<(String, usize)>,
     /// When true, every Get Attribute List (Service 0x03) request fails with
     /// CIP status 0x04, regardless of tag. Reproduces the real-hardware
     /// behavior observed on a ControlLogix 1756-L75 through a 1756-EN2T
@@ -122,6 +125,11 @@ pub struct SimBehavior {
     /// When true, Read Modify Write Tag (0x4E) is refused with status 0x08
     /// (service not supported), as a controller without the service would.
     pub reject_read_modify_write: bool,
+    /// Forces the general status of every Multiple Service Packet reply.
+    /// `Some(0x00)` keeps success even when an embedded service failed, as
+    /// some controllers answer; any other value replaces the 0x1E/0x00 a
+    /// CompactLogix 5380 returns. The embedded replies are still sent.
+    pub msp_general_status: Option<u8>,
 }
 
 struct SimRuntimeBehavior {
@@ -212,11 +220,16 @@ impl SimRuntimeBehavior {
             .any(|configured| configured == tag_name)
     }
 
-    fn should_fail_write(&self, tag_name: &str) -> bool {
+    fn should_fail_write(&self, tag_name: &str, write_count: usize) -> bool {
         self.config
             .fail_write_tags
             .iter()
             .any(|configured| configured == tag_name)
+            || self
+                .config
+                .fail_write_once_on_counts
+                .iter()
+                .any(|(configured, count)| configured == tag_name && *count == write_count)
     }
 }
 
@@ -743,9 +756,9 @@ fn handle_write_cip_request(
     };
     let tag_name = canonical_tag_name(tags, tag_name);
 
-    behavior.record_write(&tag_name);
+    let write_count = behavior.record_write(&tag_name);
 
-    if behavior.should_fail_write(&tag_name) {
+    if behavior.should_fail_write(&tag_name, write_count) {
         return build_cip_error_reply(CIP_REPLY_WRITE, CIP_STATUS_PATH_SEGMENT_ERROR);
     }
 
@@ -1155,9 +1168,9 @@ fn handle_write_fragmented(
     };
     let tag_name = canonical_tag_name(tags, tag_name);
 
-    behavior.record_write(&tag_name);
+    let write_count = behavior.record_write(&tag_name);
 
-    if behavior.should_fail_write(&tag_name) {
+    if behavior.should_fail_write(&tag_name, write_count) {
         return build_cip_error_reply(
             CIP_REPLY_WRITE_TAG_FRAGMENTED,
             CIP_STATUS_PATH_SEGMENT_ERROR,
@@ -1312,7 +1325,9 @@ fn build_multiple_service_response(
     // Like a CompactLogix 5380 (firmware 36), the general status is 0x1E
     // (embedded service error) when any embedded reply failed, and every
     // embedded reply is still returned.
-    let general_status = if replies.iter().any(|reply| {
+    let general_status = if let Some(status) = behavior.config.msp_general_status {
+        status
+    } else if replies.iter().any(|reply| {
         reply
             .get(2)
             .is_some_and(|status| *status != CIP_STATUS_SUCCESS)
@@ -1660,8 +1675,8 @@ fn handle_read_modify_write(
         return build_cip_error_reply(CIP_REPLY_READ_MODIFY_WRITE, CIP_STATUS_PATH_SEGMENT_ERROR);
     };
     let tag_name = canonical_tag_name(tags, tag_name);
-    behavior.record_write(&tag_name);
-    if behavior.should_fail_write(&tag_name) {
+    let write_count = behavior.record_write(&tag_name);
+    if behavior.should_fail_write(&tag_name, write_count) {
         return build_cip_error_reply(CIP_REPLY_READ_MODIFY_WRITE, CIP_STATUS_PATH_SEGMENT_ERROR);
     }
     let path_end = 2 + cip_request.get(1).copied().unwrap_or(0) as usize * 2;
