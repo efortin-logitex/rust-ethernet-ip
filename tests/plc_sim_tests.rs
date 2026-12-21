@@ -1427,21 +1427,104 @@ async fn rejected_bool_write_is_not_replayed_across_other_operations() {
     .await;
 }
 
+/// Connects a client and teaches it that the controller refuses Read Modify
+/// Write Tag, so packed BOOL writes take the whole-DWORD path.
+async fn learn_read_modify_write_is_refused(sim: &SimulatedPlc) -> EipClient {
+    let mut client = EipClient::connect(&format!("{}", sim.address))
+        .await
+        .expect("connect");
+    client
+        .write_tag("BOOL_ARRAY[10]", PlcValue::Bool(false))
+        .await
+        .expect("learn that Read Modify Write Tag is refused");
+    client
+}
+
+#[tokio::test]
+async fn unsent_dependent_bool_write_keeps_its_own_error_when_its_packet_fails() {
+    // The second write depends on the rejected first one; its reread fails,
+    // so it is never sent. Whether or not it would have shared a packet with
+    // the DINT write, whose packet fails as a whole, it reports its own
+    // reread failure, not the packet's error. Whole-DWORD path: with Read
+    // Modify Write Tag no write depends on another.
+    let probe = SimulatedPlc::start_with_behavior(SimBehavior {
+        reject_read_modify_write: true,
+        ..SimBehavior::default()
+    })
+    .await;
+    learn_read_modify_write_is_refused(&probe).await;
+    let earlier_reads = probe.read_count("BOOL_ARRAY");
+    let earlier_writes = probe.write_count("BOOL_ARRAY");
+
+    let mut unsent_errors = Vec::new();
+    for max_operations_per_packet in [1, 2] {
+        let sim = SimulatedPlc::start_with_behavior(SimBehavior {
+            reject_read_modify_write: true,
+            fail_write_once_on_counts: vec![("BOOL_ARRAY".to_string(), earlier_writes + 1)],
+            fail_read_once_on_counts: vec![("BOOL_ARRAY".to_string(), earlier_reads + 3)],
+            msp_general_status: Some(0x08),
+            ..SimBehavior::default()
+        })
+        .await;
+        let mut client = learn_read_modify_write_is_refused(&sim).await;
+        client.configure_batch_operations(BatchConfig {
+            max_operations_per_packet,
+            continue_on_error: true,
+            optimize_packet_packing: false,
+            ..BatchConfig::default()
+        });
+
+        let results = client
+            .execute_batch(&[
+                BatchOperation::Write {
+                    tag_name: "BOOL_ARRAY[1]".to_string(),
+                    value: PlcValue::Bool(true),
+                },
+                BatchOperation::Write {
+                    tag_name: "BOOL_ARRAY[2]".to_string(),
+                    value: PlcValue::Bool(true),
+                },
+                BatchOperation::Write {
+                    tag_name: "DINT_TAG".to_string(),
+                    value: PlcValue::Dint(7),
+                },
+            ])
+            .await
+            .expect("batch");
+
+        let mode = format!("max_ops={max_operations_per_packet}");
+        assert_eq!(
+            sim.write_count("BOOL_ARRAY") - earlier_writes,
+            1,
+            "one BOOL write sent, {mode}"
+        );
+        assert_eq!(sim.write_count("DINT_TAG"), 1, "{mode}");
+        assert!(
+            matches!(results[0].result, Err(BatchError::NetworkError(_))),
+            "{:?}, {mode}",
+            results[0].result
+        );
+        match &results[1].result {
+            Err(BatchError::Other(message)) => unsent_errors.push(message.clone()),
+            other => panic!("unsent write: {other:?}, {mode}"),
+        }
+        assert!(
+            matches!(results[2].result, Err(BatchError::NetworkError(_))),
+            "{:?}, {mode}",
+            results[2].result
+        );
+    }
+    assert_eq!(
+        unsent_errors[0], unsent_errors[1],
+        "same error at both limits"
+    );
+}
+
 #[tokio::test]
 async fn dependent_bool_write_is_not_sent_when_its_reread_fails() {
     // Whole-DWORD path (the controller refuses Read Modify Write Tag): the
     // first write is rejected, so the second must reread the DWORD when it is
     // sent; that read fails too. The second write is never sent.
-    async fn learn_read_modify_write_is_refused(sim: &SimulatedPlc) -> EipClient {
-        let mut client = EipClient::connect(&format!("{}", sim.address))
-            .await
-            .expect("connect");
-        client
-            .write_tag("BOOL_ARRAY[10]", PlcValue::Bool(false))
-            .await
-            .expect("learn that Read Modify Write Tag is refused");
-        client
-    }
     let probe = SimulatedPlc::start_with_behavior(SimBehavior {
         reject_read_modify_write: true,
         ..SimBehavior::default()

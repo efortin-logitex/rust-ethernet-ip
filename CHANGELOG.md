@@ -90,7 +90,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bit the controller rejected is never written by a later operation, and each
   operation keeps its own result. Array names are compared without case, as
   Logix does. A batch that sets k bits of one word costs one controller read
-  and k packets.
+  and k packets. The fresh read happens when the dependent write is sent, so
+  it can fail after earlier writes of the batch have already reached the
+  controller; the dependent write is then not sent, and it reports that read
+  failure as its own result even when the packet it would have shared fails.
 
 - Fixed `execute_batch` failing every operation of a batch when only some of
   them failed on a Logix controller. The controller answers such a Multiple
