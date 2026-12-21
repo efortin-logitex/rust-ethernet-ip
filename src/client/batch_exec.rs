@@ -140,23 +140,6 @@ impl EipClient {
 
             match self.execute_operation_group(group).await {
                 Ok(mut group_results) => {
-                    // A packet can succeed as a whole while some of its
-                    // operations failed (general status 0x1E). Without
-                    // continue_on_error, that failure stops the batch before
-                    // any later packet is sent, as a failed packet does.
-                    if !self.batch_config.continue_on_error
-                        && let Some((operation, error)) = group_results.iter().find_map(|result| {
-                            result
-                                .result
-                                .as_ref()
-                                .err()
-                                .map(|error| (&result.operation, error))
-                        })
-                    {
-                        return Err(crate::error::EtherNetIpError::Protocol(format!(
-                            "Batch stopped after a failed operation ({operation:?}): {error}"
-                        )));
-                    }
                     all_results.append(&mut group_results);
                 }
                 Err(e) => {
@@ -529,6 +512,9 @@ impl EipClient {
 
         // Parse response and create results
         let parsed_results = self.parse_multiple_service_response(&response, operations)?;
+        let embedded_service_error = self
+            .extract_cip_from_response(&response)
+            .is_ok_and(|cip| cip.get(2) == Some(&CIP_STATUS_EMBEDDED_SERVICE_ERROR));
 
         let execution_time = start_time.elapsed();
 
@@ -596,6 +582,24 @@ impl EipClient {
                 result,
                 execution_time_us: op_execution_time,
             });
+        }
+
+        // Without continue_on_error, a 0x1E packet fails as a whole, as it
+        // always has, unless every failed operation was recovered above (a
+        // schema-drift read, or a bit write the controller refused with 0x08).
+        if embedded_service_error
+            && !self.batch_config.continue_on_error
+            && results.iter().any(|result| result.result.is_err())
+        {
+            return Err(crate::error::EtherNetIpError::Protocol(
+                self.describe_multiple_service_error(
+                    CIP_STATUS_EMBEDDED_SERVICE_ERROR,
+                    &operations
+                        .iter()
+                        .map(|prepared| prepared.operation.clone())
+                        .collect::<Vec<_>>(),
+                ),
+            ));
         }
 
         Ok(results)
@@ -870,10 +874,19 @@ impl EipClient {
 
         // 0x1E (embedded service error) means at least one embedded service
         // failed; Logix still returns every embedded reply, so each operation
-        // gets its own result below. Any other general status fails the packet.
+        // gets its own result below. Without continue_on_error, the caller
+        // fails the packet as a whole once recoveries have run (see
+        // `execute_operation_group`). Any other non-zero general status fails
+        // the packet.
         if general_status != 0x00 && general_status != CIP_STATUS_EMBEDDED_SERVICE_ERROR {
             return Err(crate::error::EtherNetIpError::Protocol(
-                Self::describe_multiple_service_error(general_status),
+                self.describe_multiple_service_error(
+                    general_status,
+                    &operations
+                        .iter()
+                        .map(|prepared| prepared.operation.clone())
+                        .collect::<Vec<_>>(),
+                ),
             ));
         }
 

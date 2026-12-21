@@ -1247,37 +1247,6 @@ async fn batch_bool_writes_to_one_dword_combine_across_name_spellings() {
 }
 
 #[tokio::test]
-async fn batch_stops_after_a_failed_packet_when_continue_on_error_is_off() {
-    // The simulator answers a packet with a failed service with 0x1E, like a
-    // CompactLogix 5380. With continue_on_error off, the write packet that
-    // follows the failed read must not be sent.
-    let sim = SimulatedPlc::start().await;
-    let addr = format!("{}", sim.address);
-    let mut client = EipClient::connect(&addr).await.expect("connect");
-    client.configure_batch_operations(BatchConfig {
-        max_operations_per_packet: 1,
-        continue_on_error: false,
-        optimize_packet_packing: false,
-        ..BatchConfig::default()
-    });
-
-    let result = client
-        .execute_batch(&[
-            BatchOperation::Read {
-                tag_name: "NO_SUCH_TAG".to_string(),
-            },
-            BatchOperation::Write {
-                tag_name: "DINT_TAG".to_string(),
-                value: PlcValue::Dint(4242),
-            },
-        ])
-        .await;
-
-    assert!(result.is_err(), "{result:?}");
-    assert_eq!(sim.write_count("DINT_TAG"), 0, "the write was not sent");
-}
-
-#[tokio::test]
 async fn batch_bool_write_keeps_a_bit_the_program_sets_meanwhile() {
     // BOOL_ARRAY[i] starts true when i % 3 == 0, so element 2 starts false.
     let sim = SimulatedPlc::start().await;
@@ -1433,6 +1402,253 @@ async fn recovered_batch_operations_do_not_stop_a_batch_without_continue_on_erro
         client.read_tag("BOOL_ARRAY[4]").await.expect("read back"),
         PlcValue::Bool(true)
     );
+}
+
+#[tokio::test]
+async fn unrecovered_failure_still_stops_a_batch_without_continue_on_error() {
+    // One packet holds a BOOL write the controller refuses with 0x08 (which
+    // the client recovers) and a read of an unknown tag (which it cannot):
+    // without continue_on_error the 0x1E packet fails, as upstream, and the
+    // next packet is not sent.
+    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
+        reject_read_modify_write: true,
+        ..SimBehavior::default()
+    })
+    .await;
+    let mut client = EipClient::connect(&format!("{}", sim.address))
+        .await
+        .expect("connect");
+    client.configure_batch_operations(BatchConfig {
+        max_operations_per_packet: 2,
+        continue_on_error: false,
+        optimize_packet_packing: false,
+        ..BatchConfig::default()
+    });
+
+    let error = client
+        .execute_batch(&[
+            BatchOperation::Write {
+                tag_name: "BOOL_ARRAY[4]".to_string(),
+                value: PlcValue::Bool(true),
+            },
+            BatchOperation::Read {
+                tag_name: "NO_SUCH_TAG".to_string(),
+            },
+            BatchOperation::Write {
+                tag_name: "DINT_TAG".to_string(),
+                value: PlcValue::Dint(4242),
+            },
+        ])
+        .await
+        .expect_err("the unrecovered failure stops the batch");
+
+    assert!(error.to_string().contains("0x1E"), "{error}");
+    assert_eq!(
+        sim.write_count("DINT_TAG"),
+        0,
+        "the next packet was not sent"
+    );
+}
+
+#[tokio::test]
+async fn batch_stops_after_a_0x1e_packet_when_continue_on_error_is_off() {
+    // The simulator answers a packet with a failed service with 0x1E, like a
+    // CompactLogix 5380. With continue_on_error off, the packet fails as a
+    // whole, as before, and the write packet that follows is not sent.
+    let sim = SimulatedPlc::start().await;
+    let mut client = batch_client(&sim, false).await;
+
+    let result = client.execute_batch(&read_then_write_dint()).await;
+
+    let error = result.expect_err("the 0x1E packet stops the batch");
+    assert!(
+        error.to_string().contains("0x1E"),
+        "previous packet-level error: {error}"
+    );
+    assert_eq!(sim.write_count("DINT_TAG"), 0, "the write was not sent");
+}
+
+#[tokio::test]
+async fn batch_continues_after_a_0x00_packet_with_an_embedded_error() {
+    // A controller that keeps general status 0x00 when an embedded service
+    // failed: the failed operation gets its own error and, as before, the
+    // next packet still runs even with continue_on_error off.
+    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
+        msp_general_status: Some(0x00),
+        ..SimBehavior::default()
+    })
+    .await;
+    let mut client = batch_client(&sim, false).await;
+
+    let results = client
+        .execute_batch(&read_then_write_dint())
+        .await
+        .expect("a 0x00 packet does not stop the batch");
+
+    assert_eq!(results.len(), 2);
+    assert!(results[0].result.is_err(), "{:?}", results[0].result);
+    assert!(results[1].result.is_ok(), "{:?}", results[1].result);
+    assert_eq!(sim.write_count("DINT_TAG"), 1, "the next packet ran");
+    assert_eq!(
+        client.read_tag("DINT_TAG").await.expect("read back"),
+        PlcValue::Dint(4242)
+    );
+}
+
+#[tokio::test]
+async fn batch_gives_per_operation_results_for_a_0x00_packet_with_continue_on_error() {
+    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
+        msp_general_status: Some(0x00),
+        ..SimBehavior::default()
+    })
+    .await;
+    let mut client = batch_client(&sim, true).await;
+
+    let results = client
+        .execute_batch(&read_then_write_dint())
+        .await
+        .expect("batch");
+
+    assert_eq!(results.len(), 2);
+    assert!(results[0].result.is_err(), "{:?}", results[0].result);
+    assert!(results[1].result.is_ok(), "{:?}", results[1].result);
+    assert_eq!(sim.write_count("DINT_TAG"), 1);
+}
+
+#[tokio::test]
+async fn batch_fails_the_packet_on_another_general_status_with_continue_on_error() {
+    // Any general status other than 0x00 and 0x1E fails every operation of
+    // the packet; with continue_on_error the batch still goes on.
+    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
+        msp_general_status: Some(0x08),
+        ..SimBehavior::default()
+    })
+    .await;
+    let mut client = batch_client(&sim, true).await;
+
+    let results = client
+        .execute_batch(&[
+            BatchOperation::Read {
+                tag_name: "DINT_TAG".to_string(),
+            },
+            BatchOperation::Read {
+                tag_name: "REAL_TAG".to_string(),
+            },
+        ])
+        .await
+        .expect("batch");
+
+    assert_eq!(results.len(), 2);
+    for result in &results {
+        let error = result.result.as_ref().expect_err("packet failure");
+        assert!(error.to_string().contains("0x08"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn batch_stops_on_another_general_status_without_continue_on_error() {
+    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
+        msp_general_status: Some(0x08),
+        ..SimBehavior::default()
+    })
+    .await;
+    let mut client = batch_client(&sim, false).await;
+
+    let error = client
+        .execute_batch(&[
+            BatchOperation::Read {
+                tag_name: "DINT_TAG".to_string(),
+            },
+            BatchOperation::Write {
+                tag_name: "DINT_TAG".to_string(),
+                value: PlcValue::Dint(4242),
+            },
+        ])
+        .await
+        .expect_err("the failed packet stops the batch");
+
+    assert!(error.to_string().contains("0x08"), "{error}");
+    assert_eq!(sim.write_count("DINT_TAG"), 0, "the write was not sent");
+}
+
+#[tokio::test]
+async fn batch_string_write_failure_in_a_0x1e_packet_keeps_its_message_without_continue_on_error() {
+    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
+        fail_write_tags: vec!["STRING_TAG".to_string()],
+        ..SimBehavior::default()
+    })
+    .await;
+    let mut client = batch_client(&sim, false).await;
+
+    let error = client
+        .execute_batch(&[BatchOperation::Write {
+            tag_name: "STRING_TAG".to_string(),
+            value: PlcValue::String("Rejected".to_string()),
+        }])
+        .await
+        .expect_err("the 0x1E packet stops the batch");
+
+    assert!(
+        error.to_string().contains("batched STRING write failed"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn batch_string_write_failure_in_a_0x1e_packet_is_isolated_with_continue_on_error() {
+    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
+        fail_write_tags: vec!["STRING_TAG".to_string()],
+        ..SimBehavior::default()
+    })
+    .await;
+    let mut client = batch_client(&sim, true).await;
+
+    let results = client
+        .execute_batch(&[
+            BatchOperation::Write {
+                tag_name: "STRING_TAG".to_string(),
+                value: PlcValue::String("Rejected".to_string()),
+            },
+            BatchOperation::Write {
+                tag_name: "DINT_TAG".to_string(),
+                value: PlcValue::Dint(4242),
+            },
+        ])
+        .await
+        .expect("batch");
+
+    assert_eq!(results.len(), 2);
+    assert!(results[0].result.is_err(), "{:?}", results[0].result);
+    assert!(results[1].result.is_ok(), "{:?}", results[1].result);
+    assert_eq!(
+        client.read_tag("DINT_TAG").await.expect("read back"),
+        PlcValue::Dint(4242)
+    );
+}
+
+async fn batch_client(sim: &SimulatedPlc, continue_on_error: bool) -> EipClient {
+    let mut client = EipClient::connect(&format!("{}", sim.address))
+        .await
+        .expect("connect");
+    client.configure_batch_operations(BatchConfig {
+        max_operations_per_packet: 1,
+        continue_on_error,
+        optimize_packet_packing: false,
+        ..BatchConfig::default()
+    });
+    client
+}
+
+fn read_then_write_dint() -> [BatchOperation; 2] {
+    [
+        BatchOperation::Read {
+            tag_name: "NO_SUCH_TAG".to_string(),
+        },
+        BatchOperation::Write {
+            tag_name: "DINT_TAG".to_string(),
+            value: PlcValue::Dint(4242),
+        },
+    ]
 }
 
 #[tokio::test]
