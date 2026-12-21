@@ -50,6 +50,10 @@ fn with_bit(dword: u32, bit_index: u32, bit_value: bool) -> u32 {
 /// Writes already planned earlier in the same batch, used while preparing it.
 #[derive(Default)]
 struct BatchWritePlan {
+    /// Whether packed BOOL writes use Read Modify Write Tag, read once for the
+    /// whole batch: the flag is shared by every clone of the client, and one
+    /// write's request kind and its DWORD must agree.
+    read_modify_write: bool,
     /// DWORDs that an earlier packed BOOL bit write changes.
     bool_dwords: std::collections::HashSet<BoolDwordKey>,
     /// Lowercased paths of earlier writes that are not packed bit writes.
@@ -536,7 +540,10 @@ impl EipClient {
         operations: &[BatchOperation],
     ) -> crate::error::Result<Vec<Vec<PreparedBatchOperation>>> {
         let mut prepared = Vec::with_capacity(operations.len());
-        let mut plan = BatchWritePlan::default();
+        let mut plan = BatchWritePlan {
+            read_modify_write: self.read_modify_write_supported(),
+            ..BatchWritePlan::default()
+        };
         for operation in operations {
             prepared.push(
                 self.build_batch_service_request(operation, &mut plan)
@@ -727,19 +734,21 @@ impl EipClient {
     }
 
     /// One batched packed BOOL element write. The DWORD's type was checked by a
-    /// read earlier in this batch. With Read Modify Write Tag the request
-    /// changes only this bit in the controller, so concurrent changes to the
-    /// DWORD's other bits are kept; without it, the whole DWORD computed for
-    /// the batch so far is written.
+    /// read earlier in this batch. With Read Modify Write Tag
+    /// (`read_modify_write`, decided once for the batch) the request changes
+    /// only this bit in the controller, so concurrent changes to the DWORD's
+    /// other bits are kept and `dword` is ignored; without it, `dword` is
+    /// written whole.
     fn packed_bool_write_request(
         &self,
+        read_modify_write: bool,
         base_name: &str,
         dword_index: u32,
         bit_index: u32,
         bit_value: bool,
         dword: u32,
     ) -> crate::error::Result<Vec<u8>> {
-        if self.read_modify_write_supported() {
+        if read_modify_write {
             let bit = 1u32 << bit_index;
             let (or_mask, and_mask) = if bit_value {
                 (bit, u32::MAX)
@@ -875,7 +884,7 @@ impl EipClient {
                     // it, a write that depends on an earlier one of the batch
                     // gets its DWORD when it is sent; the request built here
                     // only sizes the packet.
-                    let read_modify_write = self.read_modify_write_supported();
+                    let read_modify_write = plan.read_modify_write;
                     let dependent = !read_modify_write && plan.touches(&key);
                     let type_checked = read_modify_write && plan.bool_dwords.contains(&key);
                     let dword = if dependent || type_checked {
@@ -908,6 +917,7 @@ impl EipClient {
                     plan.bool_dwords.insert(key.clone());
 
                     let request = self.packed_bool_write_request(
+                        read_modify_write,
                         &base_name,
                         dword_index,
                         bit_index,
@@ -1404,6 +1414,26 @@ mod tests {
             packed_bool_write: None,
             plain_write_path: Some(tag_name.to_ascii_lowercase()),
         }
+    }
+
+    #[test]
+    fn packed_bool_write_request_follows_the_batch_decision_not_the_live_flag() {
+        // The flag is shared by every clone of the client and can flip while a
+        // batch is prepared; a request prepared for Read Modify Write with a
+        // placeholder DWORD must never go out as a whole-DWORD write.
+        let client = EipClient::new_unconnected_for_testing();
+        client.mark_read_modify_write_unsupported();
+        let request = client
+            .packed_bool_write_request(true, "Bits", 0, 3, true, 0)
+            .expect("request");
+        assert_eq!(request.first(), Some(&crate::client::READ_MODIFY_WRITE_TAG));
+
+        let client = EipClient::new_unconnected_for_testing();
+        let request = client
+            .packed_bool_write_request(false, "Bits", 0, 3, true, 0b1000)
+            .expect("request");
+        assert_ne!(request.first(), Some(&crate::client::READ_MODIFY_WRITE_TAG));
+        assert!(request.ends_with(&0b1000u32.to_le_bytes()));
     }
 
     #[test]
