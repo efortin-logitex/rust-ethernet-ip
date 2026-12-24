@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hardware. Results and errors for supported element types are unchanged;
   structure and packed BOOL arrays are still rejected.
 
+- `write_tag` no longer reads the array before writing one of its elements: one
+  request instead of two. For a packed `BOOL[]`, the type is read on the first
+  write only: two requests afterwards instead of three.
+
 ### Fixed
 
 - Fixed `execute_batch` failing every operation of a batch when only some of
@@ -65,6 +69,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fragments, and advances the offset by data bytes only. The test simulator
   now answers fragmented reads the way the hardware does, and a position-encoded
   1,308-byte structure test pins the byte-exact result.
+
+- Fixed `write_tag` storing wrong data when a value of another type was written
+  to an array element, such as `write_tag("MyDints[3]", PlcValue::Real(1.0))`.
+  The client read the array's type and labelled the value's bytes with it, so
+  the controller could not see the mismatch: the call returned `Ok` and the
+  `DINT` became 1065353216. A `LINT` lost its upper 32 bits the same way. The
+  request now carries the value's own type, as scalar and batch writes already
+  did, and the controller refuses a mismatch with extended error `0x2107`. An
+  integer of the same width and the other signedness is still accepted and
+  stores the same bits.
 
 ## [1.2.1] - 2026-08-22
 
