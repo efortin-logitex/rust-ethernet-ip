@@ -388,6 +388,15 @@ impl SimulatedPlc {
         );
     }
 
+    /// Replaces a tag with an opaque structure while the simulator remains online.
+    #[allow(dead_code)]
+    pub fn replace_with_structure(&self, tag_name: &str, handle: u16, data: Vec<u8>) {
+        self.tags
+            .lock()
+            .expect("tag lock")
+            .insert(tag_name.to_string(), TagValue::Structure { handle, data });
+    }
+
     /// Removes a tag so tests can model the temporary Symbol Not Found window.
     #[allow(dead_code)]
     pub fn remove_tag(&self, tag_name: &str) {
