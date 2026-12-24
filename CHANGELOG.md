@@ -19,21 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   data: each read it affects takes the existing recovery path once, after
   which the cache holds the controller's answer. On a controller that answers
   a packet with a failed service with `0x1E`, as a CompactLogix 5380 does, the
-  batch recovery needs the `0x1E` fix listed under Fixed. Writes ignore declarations and confirm
-  the kind with the controller as before. Declarations are cleared by
+  batch recovery needs the `0x1E` fix listed under Fixed. A BOOL
+  element write still type-checks its 32-bit word before changing it, and
+  other writes do not use the declaration. Declarations are cleared by
   `refresh_schema()` and route changes, like the rest of the array-kind cache.
 
 ### Changed
 
-- Made the application-level dependencies optional, behind default features,
-  so a library that only needs the client can set `default-features = false`:
-  `tracing-init` (`init_tracing`, `try_init_tracing`, `tracing-subscriber`),
-  `config-file` (`ProductionConfig::from_file` and `to_file`, `toml`) and
-  `build-info` (git and build metadata in `version`, `vergen` and the `git`
-  CLI at build time). With the default features the API is unchanged.
-- Replaced the `regex` crate in tag name validation with a hand-written
-  matcher. It accepts the same names, except that array indexes must now use
-  ASCII digits (the former `\d` also accepted other Unicode decimal digits).
 - Bit writes to a DINT (`Tag.5`, `write_bit`) and element writes to a packed
   `BOOL[]` now change the bit in the controller with Read Modify Write Tag
   (`0x4E`) instead of writing back the whole 32-bit word that was read. The
@@ -65,7 +57,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hardware. Results and errors for supported element types are unchanged;
   structure and packed BOOL arrays are still rejected.
 
+- `write_tag` no longer reads the array before writing one of its elements: one
+  request instead of two. For a packed `BOOL[]`, the type is read on the first
+  write only: two requests afterwards instead of three.
+
+- Made the application-level dependencies optional, behind default features,
+  so a library that only needs the client can set `default-features = false`:
+  `tracing-init` (`init_tracing`, `try_init_tracing`, `tracing-subscriber`),
+  `config-file` (`ProductionConfig::from_file` and `to_file`, `toml`) and
+  `build-info` (git and build metadata in `version`, `vergen` and the `git`
+  CLI at build time). With the default features the API is unchanged.
+
+- Replaced the `regex` crate in tag name validation with a hand-written
+  matcher. It accepts the same names, except that array indexes must now use
+  ASCII digits (the former `\d` also accepted other Unicode decimal digits).
+
 ### Fixed
+
+- Fixed `execute_batch` failing every operation of a batch when only some of
+  them failed on a Logix controller. The controller answers such a Multiple
+  Service Packet with general status `0x1E` (embedded service error) and still
+  returns every embedded reply; the client treated `0x1E` as a failure of the
+  whole packet, so one unknown tag turned all results into errors. Each
+  operation now gets its own result, as the batch API documents, when
+  `BatchConfig::continue_on_error` is `true` (the default). With it set to
+  `false`, a `0x1E` reply still fails the packet and stops the batch, as
+  before. Replies with general status `0x00` are handled as before. A
+  `0x1E` packet whose failed operations were all recovered by the client (a
+  schema-drift read, or a packed BOOL write the controller refused with
+  `0x08`) does not fail.
+
+- Fixed `execute_batch` losing BOOL writes when several elements of a packed
+  `BOOL[]` that share one 32-bit word were written in the same batch. Each
+  write read the word from the controller before the batch ran, set its own
+  bit, and wrote the whole word back, so only the last write to each word
+  survived. A write whose word an earlier write of the batch may change (a
+  bit write to the same word, or a write to the array, one of its elements,
+  or a structure that contains it) is now sent in a later packet than that
+  write, and its word is built when it is sent: from the value the controller
+  accepted, or from a fresh controller read when the earlier write failed. A
+  bit the controller rejected is never written by a later operation, and each
+  operation keeps its own result. Array names are compared without case, as
+  Logix does. A batch that sets k bits of one word costs one controller read
+  and k packets. The fresh read happens when the dependent write is sent, so
+  it can fail after earlier writes of the batch have already reached the
+  controller; the dependent write is then not sent, and it reports that read
+  failure as its own result even when the packet it would have shared fails.
 
 - Fixed Read Tag Fragmented requests sent without a route path. A controller
   that refuses an unrouted Unconnected Send answers `0xD2` status `0x01`; the
@@ -87,35 +124,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now answers fragmented reads the way the hardware does, and a position-encoded
   1,308-byte structure test pins the byte-exact result.
 
-- Fixed `execute_batch` losing BOOL writes when several elements of a packed
-  `BOOL[]` that share one 32-bit word were written in the same batch. Each
-  write read the word from the controller before the batch ran, set its own
-  bit, and wrote the whole word back, so only the last write to each word
-  survived. A write whose word an earlier write of the batch may change (a
-  bit write to the same word, or a write to the array, one of its elements,
-  or a structure that contains it) is now sent in a later packet than that
-  write, and its word is built when it is sent: from the value the controller
-  accepted, or from a fresh controller read when the earlier write failed. A
-  bit the controller rejected is never written by a later operation, and each
-  operation keeps its own result. Array names are compared without case, as
-  Logix does. A batch that sets k bits of one word costs one controller read
-  and k packets. The fresh read happens when the dependent write is sent, so
-  it can fail after earlier writes of the batch have already reached the
-  controller; the dependent write is then not sent, and it reports that read
-  failure as its own result even when the packet it would have shared fails.
-
-- Fixed `execute_batch` failing every operation of a batch when only some of
-  them failed on a Logix controller. The controller answers such a Multiple
-  Service Packet with general status `0x1E` (embedded service error) and still
-  returns every embedded reply; the client treated `0x1E` as a failure of the
-  whole packet, so one unknown tag turned all results into errors. Each
-  operation now gets its own result, as the batch API documents, when
-  `BatchConfig::continue_on_error` is `true` (the default). With it set to
-  `false`, a `0x1E` reply still fails the packet and stops the batch, as
-  before. Replies with general status `0x00` are handled as before. A
-  `0x1E` packet whose failed operations were all recovered by the client (a
-  schema-drift read, or a packed BOOL write the controller refused with
-  `0x08`) does not fail.
+- Fixed `write_tag` storing wrong data when a value of another type was written
+  to an array element, such as `write_tag("MyDints[3]", PlcValue::Real(1.0))`.
+  The client read the array's type and labelled the value's bytes with it, so
+  the controller could not see the mismatch: the call returned `Ok` and the
+  `DINT` became 1065353216. A `LINT` lost its upper 32 bits the same way. The
+  request now carries the value's own type, as scalar and batch writes already
+  did, and the controller refuses a mismatch with extended error `0x2107`. An
+  integer of the same width and the other signedness is still accepted and
+  stores the same bits.
 
 ## [1.2.1] - 2026-08-22
 

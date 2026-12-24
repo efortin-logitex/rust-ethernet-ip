@@ -1,6 +1,6 @@
 mod plc_sim;
 
-use plc_sim::{SimBehavior, SimulatedPlc};
+use plc_sim::{LaterFragmentFault, SimBehavior, SimulatedPlc};
 use rust_ethernet_ip::error::EtherNetIpError;
 use rust_ethernet_ip::{ArrayKind, BatchConfig, BatchError, BatchOperation, EipClient, PlcValue};
 
@@ -303,6 +303,45 @@ async fn remembered_large_tag_that_became_a_bool_array_reads_like_a_plain_read()
 }
 
 #[tokio::test]
+async fn malformed_later_fragment_fails_the_read_instead_of_returning_shifted_data() {
+    // The reassembled length cannot reveal a misplaced fragment, so anything
+    // but the expected type prefix must fail the read, and an empty partial
+    // fragment must not loop forever.
+    for (fault, expected) in [
+        (LaterFragmentFault::ChangedPrefix, "changed type prefix"),
+        (LaterFragmentFault::MissingPrefix, "changed type prefix"),
+        (LaterFragmentFault::EmptyPartial, "empty partial fragment"),
+    ] {
+        let sim = SimulatedPlc::start_with_behavior(SimBehavior {
+            later_fragment_fault: Some(fault),
+            ..SimBehavior::default()
+        })
+        .await;
+        let mut client = EipClient::connect(&format!("{}", sim.address))
+            .await
+            .expect("connect");
+
+        let before = sim.send_rr_count();
+        let error = client
+            .read_tag("LARGE_UDT")
+            .await
+            .expect_err("a malformed fragment must fail the read");
+        assert!(
+            matches!(&error, EtherNetIpError::Protocol(message)
+                if message.contains(expected) && message.contains("offset 492")),
+            "{fault:?}: {error}"
+        );
+        assert_eq!(
+            sim.send_rr_count() - before,
+            3,
+            "plain read, first fragment, malformed fragment: {fault:?}"
+        );
+        // The session is still usable.
+        client.read_tag("DINT_TAG").await.expect("next read");
+    }
+}
+
+#[tokio::test]
 async fn simulated_plc_batch_string_write_read_round_trip() {
     let sim = SimulatedPlc::start().await;
     let addr = format!("{}", sim.address);
@@ -408,6 +447,128 @@ async fn simulated_plc_read_write_dint_array_element() {
 
     let updated = client.read_tag("DINT_ARRAY[1]").await.expect("read");
     assert_eq!(updated, PlcValue::Dint(55));
+}
+
+#[tokio::test]
+async fn array_element_write_of_another_type_is_refused() {
+    for value in [PlcValue::Real(1.0), PlcValue::Lint((1 << 32) + 6)] {
+        let sim = SimulatedPlc::start().await;
+        let addr = format!("{}", sim.address);
+        let mut client = EipClient::connect(&addr).await.expect("connect");
+
+        let error = client
+            .write_tag("DINT_ARRAY[1]", value.clone())
+            .await
+            .expect_err("the array stores DINT elements");
+        assert!(error.to_string().contains("0x2107"), "{value:?}: {error}");
+
+        for (index, stored) in [(1, 20), (2, 30)] {
+            assert_eq!(
+                client
+                    .read_tag(&format!("DINT_ARRAY[{index}]"))
+                    .await
+                    .expect("read"),
+                PlcValue::Dint(stored),
+                "{value:?} must leave element {index} unchanged"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn array_element_write_needs_no_read() {
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+
+    for value in [55, 56] {
+        client
+            .write_tag("DINT_ARRAY[1]", PlcValue::Dint(value))
+            .await
+            .expect("write");
+    }
+
+    assert_eq!(sim.write_count("DINT_ARRAY"), 2);
+    assert_eq!(sim.read_count("DINT_ARRAY"), 0);
+}
+
+#[tokio::test]
+async fn bool_array_element_write_probes_the_array_once() {
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+
+    for index in [5, 35] {
+        client
+            .write_tag(&format!("BOOL_ARRAY[{index}]"), PlcValue::Bool(true))
+            .await
+            .expect("write");
+    }
+
+    // One type probe, then one DWORD read for each write.
+    assert_eq!(sim.read_count("BOOL_ARRAY"), 3);
+}
+
+#[tokio::test]
+async fn array_element_write_accepts_the_other_signedness() {
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+
+    client
+        .write_tag("DINT_ARRAY[1]", PlcValue::Udint(4_000_000_000))
+        .await
+        .expect("same width, other signedness");
+
+    assert_eq!(
+        client.read_tag("DINT_ARRAY[1]").await.expect("read"),
+        PlcValue::Dint(4_000_000_000_u32 as i32)
+    );
+}
+
+#[tokio::test]
+async fn non_bool_write_to_a_bool_array_element_is_refused() {
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+
+    let before = client.read_tag("BOOL_ARRAY[1]").await.expect("read");
+    client
+        .write_tag("BOOL_ARRAY[1]", PlcValue::Dint(-1))
+        .await
+        .expect_err("a BOOL array element only takes a BOOL");
+
+    assert_eq!(
+        client.read_tag("BOOL_ARRAY[1]").await.expect("read"),
+        before
+    );
+    assert_eq!(
+        client.read_tag("BOOL_ARRAY[32]").await.expect("read"),
+        PlcValue::Bool(false)
+    );
+}
+
+#[tokio::test]
+async fn bool_write_follows_an_array_that_became_a_bool_array() {
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+
+    client
+        .read_tag("DINT_ARRAY[1]")
+        .await
+        .expect("cache as DINT");
+    sim.replace_with_bool_array("DINT_ARRAY", [false; 64]);
+
+    client
+        .write_tag("DINT_ARRAY[33]", PlcValue::Bool(true))
+        .await
+        .expect("write");
+
+    assert_eq!(
+        client.read_tag("DINT_ARRAY[33]").await.expect("read"),
+        PlcValue::Bool(true)
+    );
 }
 
 #[tokio::test]
@@ -844,7 +1005,7 @@ async fn write_tag_ignores_a_wrong_array_kind_declaration() {
         .write_tag("BOOL_ARRAY[4]", PlcValue::Bool(true))
         .await
         .expect("write");
-    // Top-level element writes always confirm the kind with the controller:
+    // An ordinary kind is confirmed with the controller before a BOOL write:
     // probe, DWORD read, DWORD write, and no failed element write first.
     // (Nested paths such as `Udt[0].Bits[3]` take a separate guarded branch
     // that the simulator has no tag for.)
@@ -859,6 +1020,67 @@ async fn write_tag_ignores_a_wrong_array_kind_declaration() {
                 .expect("read back"),
             PlcValue::Bool(expected),
             "BOOL_ARRAY[{index}]"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bool_write_under_a_packed_declaration_only_reads_the_dword() {
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    client.declare_array_kind("BOOL_ARRAY", ArrayKind::PackedBool);
+
+    client
+        .write_tag("BOOL_ARRAY[4]", PlcValue::Bool(true))
+        .await
+        .expect("write");
+
+    assert_eq!(sim.read_count("BOOL_ARRAY"), 1, "no separate type probe");
+    assert_eq!(
+        client.read_tag("BOOL_ARRAY[4]").await.expect("read"),
+        PlcValue::Bool(true)
+    );
+}
+
+#[tokio::test]
+async fn bool_write_under_a_wrong_packed_declaration_changes_nothing() {
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+
+    for batched in [false, true] {
+        client.refresh_schema().await;
+        client.declare_array_kind("DINT_ARRAY", ArrayKind::PackedBool);
+        let before = client
+            .read_array_range("DINT_ARRAY", 0, 10)
+            .await
+            .expect("read");
+
+        let refused = if batched {
+            let results = client
+                .execute_batch(&[BatchOperation::Write {
+                    tag_name: "DINT_ARRAY[1]".to_string(),
+                    value: PlcValue::Bool(true),
+                }])
+                .await
+                .expect("batch");
+            results[0].result.is_err()
+        } else {
+            client
+                .write_tag("DINT_ARRAY[1]", PlcValue::Bool(true))
+                .await
+                .is_err()
+        };
+
+        assert!(refused, "a DINT element does not take a BOOL ({batched})");
+        assert_eq!(
+            client
+                .read_array_range("DINT_ARRAY", 0, 10)
+                .await
+                .expect("read"),
+            before,
+            "batched={batched}"
         );
     }
 }
@@ -900,7 +1122,7 @@ async fn declared_array_kinds_let_a_cold_batch_skip_probes() {
 #[tokio::test]
 async fn batch_bool_write_ignores_a_wrong_array_kind_declaration() {
     // A packed BOOL array declared as ordinary must still be written as a bit of
-    // its DWORD: writes confirm the kind with the controller.
+    // its DWORD: a BOOL write confirms an ordinary kind with the controller.
     let sim = SimulatedPlc::start().await;
     let addr = format!("{}", sim.address);
     let mut client = EipClient::connect(&addr).await.expect("connect");
@@ -1155,6 +1377,207 @@ async fn bit_writes_fall_back_when_read_modify_write_is_unsupported() {
     );
     // Read, refused 0x4E, whole-word write; then the refusal is remembered.
     assert_eq!((first, second), (3, 2));
+}
+
+#[tokio::test]
+async fn batch_stops_after_a_0x1e_packet_when_continue_on_error_is_off() {
+    // The simulator answers a packet with a failed service with 0x1E, like a
+    // CompactLogix 5380. With continue_on_error off, the packet fails as a
+    // whole, as before, and the write packet that follows is not sent.
+    let sim = SimulatedPlc::start().await;
+    let mut client = batch_client(&sim, false).await;
+
+    let result = client.execute_batch(&read_then_write_dint()).await;
+
+    let error = result.expect_err("the 0x1E packet stops the batch");
+    assert!(
+        error.to_string().contains("0x1E"),
+        "previous packet-level error: {error}"
+    );
+    assert_eq!(sim.write_count("DINT_TAG"), 0, "the write was not sent");
+}
+
+#[tokio::test]
+async fn batch_continues_after_a_0x00_packet_with_an_embedded_error() {
+    // A controller that keeps general status 0x00 when an embedded service
+    // failed: the failed operation gets its own error and, as before, the
+    // next packet still runs even with continue_on_error off.
+    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
+        msp_general_status: Some(0x00),
+        ..SimBehavior::default()
+    })
+    .await;
+    let mut client = batch_client(&sim, false).await;
+
+    let results = client
+        .execute_batch(&read_then_write_dint())
+        .await
+        .expect("a 0x00 packet does not stop the batch");
+
+    assert_eq!(results.len(), 2);
+    assert!(results[0].result.is_err(), "{:?}", results[0].result);
+    assert!(results[1].result.is_ok(), "{:?}", results[1].result);
+    assert_eq!(sim.write_count("DINT_TAG"), 1, "the next packet ran");
+    assert_eq!(
+        client.read_tag("DINT_TAG").await.expect("read back"),
+        PlcValue::Dint(4242)
+    );
+}
+
+async fn batch_client(sim: &SimulatedPlc, continue_on_error: bool) -> EipClient {
+    let mut client = EipClient::connect(&format!("{}", sim.address))
+        .await
+        .expect("connect");
+    client.configure_batch_operations(BatchConfig {
+        max_operations_per_packet: 1,
+        continue_on_error,
+        optimize_packet_packing: false,
+        ..BatchConfig::default()
+    });
+    client
+}
+
+fn read_then_write_dint() -> [BatchOperation; 2] {
+    [
+        BatchOperation::Read {
+            tag_name: "NO_SUCH_TAG".to_string(),
+        },
+        BatchOperation::Write {
+            tag_name: "DINT_TAG".to_string(),
+            value: PlcValue::Dint(4242),
+        },
+    ]
+}
+
+#[tokio::test]
+async fn batch_gives_per_operation_results_for_a_0x00_packet_with_continue_on_error() {
+    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
+        msp_general_status: Some(0x00),
+        ..SimBehavior::default()
+    })
+    .await;
+    let mut client = batch_client(&sim, true).await;
+
+    let results = client
+        .execute_batch(&read_then_write_dint())
+        .await
+        .expect("batch");
+
+    assert_eq!(results.len(), 2);
+    assert!(results[0].result.is_err(), "{:?}", results[0].result);
+    assert!(results[1].result.is_ok(), "{:?}", results[1].result);
+    assert_eq!(sim.write_count("DINT_TAG"), 1);
+}
+
+#[tokio::test]
+async fn batch_fails_the_packet_on_another_general_status_with_continue_on_error() {
+    // Any general status other than 0x00 and 0x1E fails every operation of
+    // the packet; with continue_on_error the batch still goes on.
+    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
+        msp_general_status: Some(0x08),
+        ..SimBehavior::default()
+    })
+    .await;
+    let mut client = batch_client(&sim, true).await;
+
+    let results = client
+        .execute_batch(&[
+            BatchOperation::Read {
+                tag_name: "DINT_TAG".to_string(),
+            },
+            BatchOperation::Read {
+                tag_name: "REAL_TAG".to_string(),
+            },
+        ])
+        .await
+        .expect("batch");
+
+    assert_eq!(results.len(), 2);
+    for result in &results {
+        let error = result.result.as_ref().expect_err("packet failure");
+        assert!(error.to_string().contains("0x08"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn batch_stops_on_another_general_status_without_continue_on_error() {
+    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
+        msp_general_status: Some(0x08),
+        ..SimBehavior::default()
+    })
+    .await;
+    let mut client = batch_client(&sim, false).await;
+
+    let error = client
+        .execute_batch(&[
+            BatchOperation::Read {
+                tag_name: "DINT_TAG".to_string(),
+            },
+            BatchOperation::Write {
+                tag_name: "DINT_TAG".to_string(),
+                value: PlcValue::Dint(4242),
+            },
+        ])
+        .await
+        .expect_err("the failed packet stops the batch");
+
+    assert!(error.to_string().contains("0x08"), "{error}");
+    assert_eq!(sim.write_count("DINT_TAG"), 0, "the write was not sent");
+}
+
+#[tokio::test]
+async fn batch_string_write_failure_in_a_0x1e_packet_keeps_its_message_without_continue_on_error() {
+    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
+        fail_write_tags: vec!["STRING_TAG".to_string()],
+        ..SimBehavior::default()
+    })
+    .await;
+    let mut client = batch_client(&sim, false).await;
+
+    let error = client
+        .execute_batch(&[BatchOperation::Write {
+            tag_name: "STRING_TAG".to_string(),
+            value: PlcValue::String("Rejected".to_string()),
+        }])
+        .await
+        .expect_err("the 0x1E packet stops the batch");
+
+    assert!(
+        error.to_string().contains("batched STRING write failed"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn batch_string_write_failure_in_a_0x1e_packet_is_isolated_with_continue_on_error() {
+    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
+        fail_write_tags: vec!["STRING_TAG".to_string()],
+        ..SimBehavior::default()
+    })
+    .await;
+    let mut client = batch_client(&sim, true).await;
+
+    let results = client
+        .execute_batch(&[
+            BatchOperation::Write {
+                tag_name: "STRING_TAG".to_string(),
+                value: PlcValue::String("Rejected".to_string()),
+            },
+            BatchOperation::Write {
+                tag_name: "DINT_TAG".to_string(),
+                value: PlcValue::Dint(4242),
+            },
+        ])
+        .await
+        .expect("batch");
+
+    assert_eq!(results.len(), 2);
+    assert!(results[0].result.is_err(), "{:?}", results[0].result);
+    assert!(results[1].result.is_ok(), "{:?}", results[1].result);
+    assert_eq!(
+        client.read_tag("DINT_TAG").await.expect("read back"),
+        PlcValue::Dint(4242)
+    );
 }
 
 #[tokio::test]
@@ -1461,7 +1884,7 @@ async fn unsent_dependent_bool_write_keeps_its_own_error_when_its_packet_fails()
         let sim = SimulatedPlc::start_with_behavior(SimBehavior {
             reject_read_modify_write: true,
             fail_write_once_on_counts: vec![("BOOL_ARRAY".to_string(), earlier_writes + 1)],
-            fail_read_once_on_counts: vec![("BOOL_ARRAY".to_string(), earlier_reads + 3)],
+            fail_read_once_on_counts: vec![("BOOL_ARRAY".to_string(), earlier_reads + 2)],
             msp_general_status: Some(0x08),
             ..SimBehavior::default()
         })
@@ -1536,12 +1959,13 @@ async fn dependent_bool_write_is_not_sent_when_its_reread_fails() {
 
     for continue_on_error in [true, false] {
         for max_operations_per_packet in [1, 2] {
-            // Reads of BOOL_ARRAY in the batch: the kind probe, the DWORD read
-            // that prepares the first write, then the reread of the second.
+            // Reads of BOOL_ARRAY in the batch: the DWORD read that prepares
+            // the first write, then the reread of the second. The earlier
+            // write already learned the array's kind.
             let sim = SimulatedPlc::start_with_behavior(SimBehavior {
                 reject_read_modify_write: true,
                 fail_write_once_on_counts: vec![("BOOL_ARRAY".to_string(), earlier_writes + 1)],
-                fail_read_once_on_counts: vec![("BOOL_ARRAY".to_string(), earlier_reads + 3)],
+                fail_read_once_on_counts: vec![("BOOL_ARRAY".to_string(), earlier_reads + 2)],
                 ..SimBehavior::default()
             })
             .await;
@@ -1571,9 +1995,9 @@ async fn dependent_bool_write_is_not_sent_when_its_reread_fails() {
             // without continue_on_error before the reread.
             let reads = sim.read_count("BOOL_ARRAY") - earlier_reads;
             if continue_on_error {
-                assert_eq!(reads, 3, "{mode}");
+                assert_eq!(reads, 2, "{mode}");
             } else {
-                assert!(matches!(reads, 2 | 3), "{reads} reads, {mode}");
+                assert!(matches!(reads, 1 | 2), "{reads} reads, {mode}");
             }
             assert_eq!(
                 sim.write_count("BOOL_ARRAY") - earlier_writes,
@@ -1841,207 +2265,6 @@ async fn unrecovered_failure_still_stops_a_batch_without_continue_on_error() {
         0,
         "the next packet was not sent"
     );
-}
-
-#[tokio::test]
-async fn batch_stops_after_a_0x1e_packet_when_continue_on_error_is_off() {
-    // The simulator answers a packet with a failed service with 0x1E, like a
-    // CompactLogix 5380. With continue_on_error off, the packet fails as a
-    // whole, as before, and the write packet that follows is not sent.
-    let sim = SimulatedPlc::start().await;
-    let mut client = batch_client(&sim, false).await;
-
-    let result = client.execute_batch(&read_then_write_dint()).await;
-
-    let error = result.expect_err("the 0x1E packet stops the batch");
-    assert!(
-        error.to_string().contains("0x1E"),
-        "previous packet-level error: {error}"
-    );
-    assert_eq!(sim.write_count("DINT_TAG"), 0, "the write was not sent");
-}
-
-#[tokio::test]
-async fn batch_continues_after_a_0x00_packet_with_an_embedded_error() {
-    // A controller that keeps general status 0x00 when an embedded service
-    // failed: the failed operation gets its own error and, as before, the
-    // next packet still runs even with continue_on_error off.
-    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
-        msp_general_status: Some(0x00),
-        ..SimBehavior::default()
-    })
-    .await;
-    let mut client = batch_client(&sim, false).await;
-
-    let results = client
-        .execute_batch(&read_then_write_dint())
-        .await
-        .expect("a 0x00 packet does not stop the batch");
-
-    assert_eq!(results.len(), 2);
-    assert!(results[0].result.is_err(), "{:?}", results[0].result);
-    assert!(results[1].result.is_ok(), "{:?}", results[1].result);
-    assert_eq!(sim.write_count("DINT_TAG"), 1, "the next packet ran");
-    assert_eq!(
-        client.read_tag("DINT_TAG").await.expect("read back"),
-        PlcValue::Dint(4242)
-    );
-}
-
-#[tokio::test]
-async fn batch_gives_per_operation_results_for_a_0x00_packet_with_continue_on_error() {
-    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
-        msp_general_status: Some(0x00),
-        ..SimBehavior::default()
-    })
-    .await;
-    let mut client = batch_client(&sim, true).await;
-
-    let results = client
-        .execute_batch(&read_then_write_dint())
-        .await
-        .expect("batch");
-
-    assert_eq!(results.len(), 2);
-    assert!(results[0].result.is_err(), "{:?}", results[0].result);
-    assert!(results[1].result.is_ok(), "{:?}", results[1].result);
-    assert_eq!(sim.write_count("DINT_TAG"), 1);
-}
-
-#[tokio::test]
-async fn batch_fails_the_packet_on_another_general_status_with_continue_on_error() {
-    // Any general status other than 0x00 and 0x1E fails every operation of
-    // the packet; with continue_on_error the batch still goes on.
-    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
-        msp_general_status: Some(0x08),
-        ..SimBehavior::default()
-    })
-    .await;
-    let mut client = batch_client(&sim, true).await;
-
-    let results = client
-        .execute_batch(&[
-            BatchOperation::Read {
-                tag_name: "DINT_TAG".to_string(),
-            },
-            BatchOperation::Read {
-                tag_name: "REAL_TAG".to_string(),
-            },
-        ])
-        .await
-        .expect("batch");
-
-    assert_eq!(results.len(), 2);
-    for result in &results {
-        let error = result.result.as_ref().expect_err("packet failure");
-        assert!(error.to_string().contains("0x08"), "{error}");
-    }
-}
-
-#[tokio::test]
-async fn batch_stops_on_another_general_status_without_continue_on_error() {
-    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
-        msp_general_status: Some(0x08),
-        ..SimBehavior::default()
-    })
-    .await;
-    let mut client = batch_client(&sim, false).await;
-
-    let error = client
-        .execute_batch(&[
-            BatchOperation::Read {
-                tag_name: "DINT_TAG".to_string(),
-            },
-            BatchOperation::Write {
-                tag_name: "DINT_TAG".to_string(),
-                value: PlcValue::Dint(4242),
-            },
-        ])
-        .await
-        .expect_err("the failed packet stops the batch");
-
-    assert!(error.to_string().contains("0x08"), "{error}");
-    assert_eq!(sim.write_count("DINT_TAG"), 0, "the write was not sent");
-}
-
-#[tokio::test]
-async fn batch_string_write_failure_in_a_0x1e_packet_keeps_its_message_without_continue_on_error() {
-    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
-        fail_write_tags: vec!["STRING_TAG".to_string()],
-        ..SimBehavior::default()
-    })
-    .await;
-    let mut client = batch_client(&sim, false).await;
-
-    let error = client
-        .execute_batch(&[BatchOperation::Write {
-            tag_name: "STRING_TAG".to_string(),
-            value: PlcValue::String("Rejected".to_string()),
-        }])
-        .await
-        .expect_err("the 0x1E packet stops the batch");
-
-    assert!(
-        error.to_string().contains("batched STRING write failed"),
-        "{error}"
-    );
-}
-
-#[tokio::test]
-async fn batch_string_write_failure_in_a_0x1e_packet_is_isolated_with_continue_on_error() {
-    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
-        fail_write_tags: vec!["STRING_TAG".to_string()],
-        ..SimBehavior::default()
-    })
-    .await;
-    let mut client = batch_client(&sim, true).await;
-
-    let results = client
-        .execute_batch(&[
-            BatchOperation::Write {
-                tag_name: "STRING_TAG".to_string(),
-                value: PlcValue::String("Rejected".to_string()),
-            },
-            BatchOperation::Write {
-                tag_name: "DINT_TAG".to_string(),
-                value: PlcValue::Dint(4242),
-            },
-        ])
-        .await
-        .expect("batch");
-
-    assert_eq!(results.len(), 2);
-    assert!(results[0].result.is_err(), "{:?}", results[0].result);
-    assert!(results[1].result.is_ok(), "{:?}", results[1].result);
-    assert_eq!(
-        client.read_tag("DINT_TAG").await.expect("read back"),
-        PlcValue::Dint(4242)
-    );
-}
-
-async fn batch_client(sim: &SimulatedPlc, continue_on_error: bool) -> EipClient {
-    let mut client = EipClient::connect(&format!("{}", sim.address))
-        .await
-        .expect("connect");
-    client.configure_batch_operations(BatchConfig {
-        max_operations_per_packet: 1,
-        continue_on_error,
-        optimize_packet_packing: false,
-        ..BatchConfig::default()
-    });
-    client
-}
-
-fn read_then_write_dint() -> [BatchOperation; 2] {
-    [
-        BatchOperation::Read {
-            tag_name: "NO_SUCH_TAG".to_string(),
-        },
-        BatchOperation::Write {
-            tag_name: "DINT_TAG".to_string(),
-            value: PlcValue::Dint(4242),
-        },
-    ]
 }
 
 #[tokio::test]

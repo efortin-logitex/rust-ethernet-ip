@@ -130,6 +130,20 @@ pub struct SimBehavior {
     /// some controllers answer; any other value replaces the 0x1E/0x00 a
     /// CompactLogix 5380 returns. The embedded replies are still sent.
     pub msp_general_status: Option<u8>,
+    /// Makes every Read Tag Fragmented reply after the first one malformed.
+    pub later_fragment_fault: Option<LaterFragmentFault>,
+}
+
+/// A malformed Read Tag Fragmented reply at a non-zero offset.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub enum LaterFragmentFault {
+    /// The structure handle differs from the first fragment's.
+    ChangedPrefix,
+    /// The type prefix is missing: the data follows the reply header directly.
+    MissingPrefix,
+    /// Partial transfer (0x06) with the type prefix and no data.
+    EmptyPartial,
 }
 
 struct SimRuntimeBehavior {
@@ -964,16 +978,34 @@ fn handle_write_cip_request(
     };
 
     let mut tags = tags.lock().expect("tag lock");
-    if let Some(index) = element_index
-        && let Some(TagValue::Array(items)) = tags.get_mut(&tag_name)
-        && index < items.len()
-    {
-        items[index] = value;
-        return build_cip_ok_write_reply();
+    let target = match (tags.get_mut(&tag_name), element_index) {
+        (Some(TagValue::Array(items)), Some(index)) => match items.get_mut(index) {
+            Some(item) => Some(item),
+            None => {
+                return build_cip_error_reply(CIP_REPLY_WRITE, CIP_STATUS_PATH_DESTINATION_UNKNOWN);
+            }
+        },
+        (target, _) => target,
+    };
+    match target {
+        // A 5069-L310ER refuses a Write Tag whose data type is not the stored
+        // type, even for a type of the same size (raw reply `CD 00 FF 01 07 21`).
+        // Packed BOOL arrays only accept DWORD data, handled above.
+        Some(TagValue::Bool(_)) if element_index.is_some() => {
+            build_cip_extended_error_reply(CIP_REPLY_WRITE, CIP_EXT_STATUS_TYPE_MISMATCH)
+        }
+        Some(stored) if std::mem::discriminant(stored) != std::mem::discriminant(&value) => {
+            build_cip_extended_error_reply(CIP_REPLY_WRITE, CIP_EXT_STATUS_TYPE_MISMATCH)
+        }
+        Some(stored) => {
+            *stored = value;
+            build_cip_ok_write_reply()
+        }
+        None => {
+            tags.insert(tag_name, value);
+            build_cip_ok_write_reply()
+        }
     }
-
-    tags.insert(tag_name, value);
-    build_cip_ok_write_reply()
 }
 
 fn build_cip_ok_write_reply() -> Vec<u8> {
@@ -1101,6 +1133,27 @@ fn build_read_fragmented_response(
     } else {
         CIP_STATUS_SUCCESS
     };
+    if let Some(fault) = behavior.config.later_fragment_fault
+        && byte_offset > 0
+    {
+        let mut response = vec![CIP_REPLY_READ_TAG_FRAGMENTED, 0x00, status, 0x00];
+        match fault {
+            LaterFragmentFault::ChangedPrefix => {
+                let mut changed = prefix.clone();
+                changed[2] ^= 0xFF;
+                response.extend_from_slice(&changed);
+                response.extend_from_slice(&data[byte_offset..end]);
+            }
+            LaterFragmentFault::MissingPrefix => {
+                response.extend_from_slice(&data[byte_offset..end]);
+            }
+            LaterFragmentFault::EmptyPartial => {
+                response[2] = CIP_STATUS_PARTIAL_TRANSFER;
+                response.extend_from_slice(&prefix);
+            }
+        }
+        return response;
+    }
     // Every fragment repeats the abbreviated type prefix before its data slice.
     let mut response = vec![CIP_REPLY_READ_TAG_FRAGMENTED, 0x00, status, 0x00];
     response.extend_from_slice(&prefix);

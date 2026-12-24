@@ -116,7 +116,8 @@ struct ArrayTypeCacheEntry {
     generation: u64,
     is_packed_bool: bool,
     /// Supplied by [`EipClient::declare_array_kind`] rather than probed. Reads
-    /// trust it (their replies are type-checked); writes probe instead.
+    /// trust it (their replies are type-checked); so do BOOL writes when it
+    /// is packed BOOL (their DWORD read is type-checked).
     declared: bool,
 }
 
@@ -131,6 +132,22 @@ pub enum ArrayKind {
     PackedBool,
     /// Any other array: atomic or structure elements.
     Ordinary,
+}
+
+/// The same bits as `value` in the integer type of the same width and the other
+/// signedness, or `None` when `value` is not an integer.
+fn with_other_signedness(value: &PlcValue) -> Option<PlcValue> {
+    match value {
+        PlcValue::Sint(v) => Some(PlcValue::Usint(v.cast_unsigned())),
+        PlcValue::Int(v) => Some(PlcValue::Uint(v.cast_unsigned())),
+        PlcValue::Dint(v) => Some(PlcValue::Udint(v.cast_unsigned())),
+        PlcValue::Lint(v) => Some(PlcValue::Ulint(v.cast_unsigned())),
+        PlcValue::Usint(v) => Some(PlcValue::Sint(v.cast_signed())),
+        PlcValue::Uint(v) => Some(PlcValue::Int(v.cast_signed())),
+        PlcValue::Udint(v) => Some(PlcValue::Dint(v.cast_signed())),
+        PlcValue::Ulint(v) => Some(PlcValue::Lint(v.cast_signed())),
+        _ => None,
+    }
 }
 
 impl DiagnosticCounters {
@@ -1323,11 +1340,11 @@ impl EipClient {
     /// `"MyArray"` for `"MyArray[5]"`, `"MyUdt.Values"` for `"MyUdt.Values[3]"`,
     /// `"Program:Main.Flags"` for `"Program:Main.Flags[40]"`.
     ///
-    /// A declaration only replaces the probe for reads, single and batched. Every
-    /// read reply carries the element type, so a wrong declaration is detected:
-    /// the read is retried once after a real probe and returns the correct value,
-    /// at the cost of the recovery round trips. Writes never rely on a
-    /// declaration; they confirm the kind with the controller as before.
+    /// Every reply carries the element type, so a wrong declaration is detected:
+    /// a read is retried once after a real probe and returns the correct value,
+    /// at the cost of the recovery round trips. A BOOL element write reads and
+    /// type-checks its 32-bit word before changing anything, whatever was
+    /// declared. Writes of other types do not use the declaration.
     ///
     /// A kind already learned from the controller is kept. Declarations belong
     /// to the current schema generation: [`EipClient::refresh_schema`] and route
@@ -1353,17 +1370,6 @@ impl EipClient {
                 declared: true,
             },
         );
-    }
-
-    /// True when the cached kind of `array_path` was learned from the
-    /// controller in the current generation (not merely declared).
-    fn array_kind_is_probed(&self, array_path: &str) -> bool {
-        let generation = self.schema_generation();
-        self.array_type_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(array_path)
-            .is_some_and(|entry| entry.generation == generation && !entry.declared)
     }
 
     fn cached_array_is_packed_bool(&self, array_path: &str) -> Option<bool> {
@@ -1893,17 +1899,6 @@ impl EipClient {
         None
     }
 
-    fn has_member_suffix_after_first_array_index(&self, tag_name: &str) -> bool {
-        if let Some(bracket_start) = tag_name.find('[')
-            && let Some(bracket_end_rel) = tag_name[bracket_start..].find(']')
-        {
-            let bracket_end_abs = bracket_start + bracket_end_rel;
-            return tag_name[bracket_end_abs + 1..].starts_with('.');
-        }
-
-        false
-    }
-
     fn parse_bit_access(&self, tag_name: &str) -> Option<(String, u8)> {
         match TagPath::parse(tag_name).ok()? {
             TagPath::Bit {
@@ -1923,19 +1918,24 @@ impl EipClient {
         }
     }
 
-    /// Kind of `array_path` for a write: a declared kind is not enough, because a
-    /// write sent with the wrong addressing cannot be detected and undone.
+    /// Kind of `array_path` for a BOOL element write.
+    ///
+    /// Only a packed BOOL kind, learned or declared, is trusted: its DWORD read
+    /// is type-checked before anything is written. Any other kind is confirmed
+    /// with the controller, because the declaration may be wrong or the array
+    /// may have become a BOOL array since.
     async fn detect_bool_array_path_for_write(
         &mut self,
         array_path: &str,
     ) -> crate::error::Result<bool> {
-        if !self.array_kind_is_probed(array_path) {
-            // Dropping a declaration is not a cache eviction; do not count it as one.
-            self.array_type_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(array_path);
+        if self.cached_array_is_packed_bool(array_path) == Some(true) {
+            return Ok(true);
         }
+        // Dropping an entry to confirm it is not a cache eviction; do not count it as one.
+        self.array_type_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(array_path);
         self.detect_bool_array_path(array_path).await
     }
 
@@ -2286,90 +2286,25 @@ impl EipClient {
         Ok((data_type, raw))
     }
 
-    /// Writes to a single array element using direct element addressing
+    /// Writes one element of an array that is not a packed BOOL array.
     ///
-    /// This method uses element addressing (0x28/0x29/0x2A segments) in the Request Path
-    /// to write directly to the specified array index, eliminating the need to read
-    /// the entire array.
-    ///
-    /// Reference: 1756-PM020, Pages 855-867 (Writing to Array Element)
-    ///
-    /// # Arguments
-    ///
-    /// * `base_array_name` - Base name of the array (e.g., `"MyArray"` for `"MyArray[10]"`)
-    /// * `index` - Element index to write (0-based)
-    /// * `value` - The value to write
-    async fn write_array_element_workaround(
+    /// The request carries the type of `value`, so the controller refuses a
+    /// value the array does not store. An integer refused for its type is sent
+    /// once more with the other signedness, which stores the same bits.
+    async fn write_array_element(
         &mut self,
-        base_array_name: &str,
-        index: u32,
-        value: PlcValue,
+        tag_name: &str,
+        value: &PlcValue,
     ) -> crate::error::Result<()> {
-        tracing::debug!(
-            "Writing to array element '{}[{}]' using element addressing",
-            base_array_name,
-            index
-        );
-
-        // First, detect if it's a BOOL array by reading with count=1
-        let test_response = self
-            .send_cip_request(&self.build_read_request_with_count(base_array_name, 1)?)
-            .await?;
-        let test_cip_data = self.extract_cip_from_response(&test_response)?;
-
-        // Check for errors in the test read response
-        if test_cip_data.len() < 3 {
-            return Err(EtherNetIpError::Protocol(
-                "Test read response too short".to_string(),
-            ));
+        match self.write_tag_direct(tag_name, value).await {
+            Err(error) if service_layer::is_2107_type_mismatch(&error) => {
+                match with_other_signedness(value) {
+                    Some(value) => self.write_tag_direct(tag_name, &value).await,
+                    None => Err(error),
+                }
+            }
+            result => result,
         }
-
-        // Check for errors in test read (including extended errors)
-        if let Err(e) = self.check_cip_error(&test_cip_data) {
-            return Err(EtherNetIpError::Protocol(format!(
-                "Cannot write to array element: Test read failed: {}",
-                e
-            )));
-        }
-
-        // Check if we have enough data to determine the data type
-        if test_cip_data.len() < 6 {
-            return Err(EtherNetIpError::Protocol(
-                "Test read response too short to determine data type".to_string(),
-            ));
-        }
-
-        let test_data_type = u16::from_le_bytes([test_cip_data[4], test_cip_data[5]]);
-
-        // If it's a BOOL array (0x00D3 = DWORD), handle it specially
-        if test_data_type == 0x00D3 {
-            return self
-                .write_bool_array_element_workaround(base_array_name, index, value)
-                .await;
-        }
-
-        // Get the data type and convert value to bytes
-        let data_type = test_data_type;
-        let value_bytes = value.to_bytes();
-
-        // Use element addressing to write directly to the specified index
-        // Reference: 1756-PM020, Pages 855-867
-        let request = self.build_write_array_request_with_index(
-            base_array_name,
-            index,
-            1, // Write 1 element
-            data_type,
-            &value_bytes,
-        )?;
-
-        let response = self.send_cip_request(&request).await?;
-        let cip_data = self.extract_cip_from_response(&response)?;
-
-        // Check for errors (including extended errors)
-        self.check_cip_error(&cip_data)?;
-
-        tracing::info!("Array element write completed successfully");
-        Ok(())
     }
 
     /// Turns a one-element Read Tag request for a 4-byte target into a Read
@@ -3745,35 +3680,15 @@ impl EipClient {
             };
         }
 
-        // Check if this is simple array element access (e.g., "ArrayName[0]").
-        // Member paths such as "ArrayName[0].Member" must use TagPath so the
-        // suffix is preserved instead of writing the whole element/base path.
-        if let Some((base_name, index)) = self.parse_array_element_access(tag_name) {
-            if !self.has_member_suffix_after_first_array_index(tag_name) {
-                tracing::debug!(
-                    "Detected array element write: {}[{}], using workaround",
-                    base_name,
-                    index
-                );
+        if let Some((array_path, index)) = self.parse_final_array_element_access(tag_name) {
+            if let PlcValue::Bool(_) = value
+                && self.detect_bool_array_path_for_write(&array_path).await?
+            {
                 return self
-                    .write_array_element_workaround(&base_name, index, value)
+                    .write_bool_array_element_workaround(&array_path, index, value)
                     .await;
             }
-
-            tracing::debug!(
-                "Array element '{}[{}]' has member access, using TagPath::parse()",
-                base_name,
-                index
-            );
-        }
-
-        if let PlcValue::Bool(_) = value
-            && let Some((parent_path, index)) = self.parse_final_array_element_access(tag_name)
-            && self.detect_bool_array_path_for_write(&parent_path).await?
-        {
-            return self
-                .write_bool_array_element_workaround(&parent_path, index, value)
-                .await;
+            return self.write_array_element(tag_name, &value).await;
         }
 
         self.write_tag_direct(tag_name, &value).await
@@ -5013,6 +4928,29 @@ mod array_type_cache_tests {
     use std::time::Instant;
 
     #[test]
+    fn other_signedness_keeps_the_bits_and_the_width() {
+        use super::{PlcValue, with_other_signedness};
+
+        for (value, other) in [
+            (PlcValue::Sint(-1), PlcValue::Usint(u8::MAX)),
+            (PlcValue::Int(-2), PlcValue::Uint(u16::MAX - 1)),
+            (PlcValue::Dint(-3), PlcValue::Udint(u32::MAX - 2)),
+            (PlcValue::Lint(i64::MIN), PlcValue::Ulint(1 << 63)),
+        ] {
+            assert_eq!(with_other_signedness(&value), Some(other.clone()));
+            assert_eq!(with_other_signedness(&other), Some(value));
+        }
+        for value in [
+            PlcValue::Bool(true),
+            PlcValue::Real(1.0),
+            PlcValue::Lreal(1.0),
+            PlcValue::String("1".to_string()),
+        ] {
+            assert_eq!(with_other_signedness(&value), None);
+        }
+    }
+
+    #[test]
     fn cache_preserves_positive_and_negative_array_classifications() {
         let client = EipClient::new_unconnected_for_testing();
 
@@ -5038,13 +4976,11 @@ mod array_type_cache_tests {
             client.cached_array_is_packed_bool("ProbedArray"),
             Some(false)
         );
-        assert!(client.array_kind_is_probed("ProbedArray"));
         assert_eq!(
             cloned.cached_array_is_packed_bool("DeclaredArray"),
             Some(false),
             "a later declaration replaces an earlier one, and clones share it"
         );
-        assert!(!client.array_kind_is_probed("DeclaredArray"));
     }
 
     #[test]
@@ -5515,6 +5451,52 @@ mod discovery_tests {
                 structure_size_bytes: 88,
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod fragment_prefix_tests {
+    use super::*;
+
+    #[test]
+    fn atomic_fragment_has_a_two_byte_prefix() {
+        let fragment = [0xCA, 0x00, 1, 2, 3, 4];
+        let (prefix, data) = EipClient::split_fragment_type_prefix(&fragment).expect("split");
+        assert_eq!(prefix, &[0xCA, 0x00]);
+        assert_eq!(data, &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn structure_fragment_has_a_four_byte_prefix_with_its_handle() {
+        let fragment = [0xA0, 0x02, 0xAF, 0xC1, 1, 2];
+        let (prefix, data) = EipClient::split_fragment_type_prefix(&fragment).expect("split");
+        assert_eq!(prefix, &[0xA0, 0x02, 0xAF, 0xC1]);
+        assert_eq!(data, &[1, 2]);
+    }
+
+    #[test]
+    fn bare_prefix_has_no_data() {
+        // What the controller answers when the offset equals the data length.
+        let fragment = [0xA0, 0x02, 0xAF, 0xC1];
+        let (_, data) = EipClient::split_fragment_type_prefix(&fragment).expect("split");
+        assert!(data.is_empty());
+    }
+
+    #[test]
+    fn fragment_shorter_than_its_prefix_is_an_error() {
+        for (fragment, expected) in [
+            (&[][..], "type prefix"),
+            (&[0xCA][..], "type prefix"),
+            (&[0xA0, 0x02][..], "structure handle"),
+            (&[0xA0, 0x02, 0xAF][..], "structure handle"),
+        ] {
+            let error = EipClient::split_fragment_type_prefix(fragment)
+                .expect_err("too short to hold a prefix");
+            assert!(
+                error.to_string().contains(expected),
+                "{fragment:02X?}: {error}"
+            );
+        }
     }
 }
 
