@@ -55,6 +55,15 @@ the deterministic application hook for known project changes.
   DINT[]/REAL[] compatibility, temporary deletion/recreation, batch result
   correlation, and fail-closed writes.
 
+- Applications can fill the cache themselves with
+  `EipClient::declare_array_kind`, so the first read of each array skips its
+  probe. Declared entries are generation-stamped like probed ones and cleared
+  by the same refresh and route changes. A probed kind is never replaced by a
+  declaration. Reads trust declared entries because every read reply is
+  type-checked and a contradiction takes the bounded recovery path; writes do
+  not, because a write sent with the wrong addressing cannot be detected and
+  replayed, so they probe whenever the entry was only declared.
+
 ## Remaining Hardening
 
 - Add an explicit native cache-clear export and thin C#, Python, and C/C++

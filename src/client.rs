@@ -111,6 +111,23 @@ struct DiagnosticCounters {
 struct ArrayTypeCacheEntry {
     generation: u64,
     is_packed_bool: bool,
+    /// Supplied by [`EipClient::declare_array_kind`] rather than probed. Reads
+    /// trust it (their replies are type-checked); so do BOOL writes when it
+    /// is packed BOOL (their DWORD read is type-checked).
+    declared: bool,
+}
+
+/// How an array tag is stored, as the caller's configuration knows it.
+///
+/// Declaring the kind with [`EipClient::declare_array_kind`] spares the type
+/// probe a read otherwise sends on the first access to each array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ArrayKind {
+    /// A `BOOL[]` array, which Logix stores as packed 32-bit words (`0x00D3`).
+    PackedBool,
+    /// Any other array: atomic or structure elements.
+    Ordinary,
 }
 
 /// The same bits as `value` in the integer type of the same width and the other
@@ -1229,6 +1246,45 @@ impl EipClient {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
+    /// Records the storage kind of an array from the caller's configuration, so
+    /// reads skip the one-element type probe on the first access to it.
+    ///
+    /// `array_path` is the array as written in tag names, without an index:
+    /// `"MyArray"` for `"MyArray[5]"`, `"MyUdt.Values"` for `"MyUdt.Values[3]"`,
+    /// `"Program:Main.Flags"` for `"Program:Main.Flags[40]"`.
+    ///
+    /// Every reply carries the element type, so a wrong declaration is detected:
+    /// a read is retried once after a real probe and returns the correct value,
+    /// at the cost of the recovery round trips. A BOOL element write reads and
+    /// type-checks its 32-bit word before changing anything, whatever was
+    /// declared. Writes of other types do not use the declaration.
+    ///
+    /// A kind already learned from the controller is kept. Declarations belong
+    /// to the current schema generation: [`EipClient::refresh_schema`] and route
+    /// changes clear them with the rest of the cache, so declare again after
+    /// either. Clones of this client share declarations.
+    pub fn declare_array_kind(&self, array_path: &str, kind: ArrayKind) {
+        let generation = self.schema_generation();
+        let mut cache = self
+            .array_type_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = cache.get(array_path)
+            && entry.generation == generation
+            && !entry.declared
+        {
+            return;
+        }
+        cache.insert(
+            array_path.to_string(),
+            ArrayTypeCacheEntry {
+                generation,
+                is_packed_bool: kind == ArrayKind::PackedBool,
+                declared: true,
+            },
+        );
+    }
+
     fn cached_array_is_packed_bool(&self, array_path: &str) -> Option<bool> {
         let generation = self.schema_generation();
         let mut cache = self
@@ -1285,6 +1341,7 @@ impl EipClient {
             ArrayTypeCacheEntry {
                 generation,
                 is_packed_bool,
+                declared: false,
             },
         );
         true
@@ -1337,6 +1394,10 @@ impl EipClient {
             "cip error 0x16",
             "0x2107",
             "expected bool array dword",
+            // Any failed DWORD read under a packed BOOL classification (for
+            // example 0x06 from an array of large structures) can mean the
+            // classification is wrong; the recovery re-probes once.
+            "when reading bool array dword",
         ]
         .iter()
         .any(|marker| message.contains(marker))
@@ -1744,9 +1805,10 @@ impl EipClient {
 
     /// Kind of `array_path` for a BOOL element write.
     ///
-    /// Only a cached packed BOOL kind is trusted: its DWORD read is type-checked
-    /// before anything is written. Any other kind is confirmed with the
-    /// controller, because the array may have become a BOOL array since.
+    /// Only a packed BOOL kind, learned or declared, is trusted: its DWORD read
+    /// is type-checked before anything is written. Any other kind is confirmed
+    /// with the controller, because the declaration may be wrong or the array
+    /// may have become a BOOL array since.
     async fn detect_bool_array_path_for_write(
         &mut self,
         array_path: &str,
@@ -2167,7 +2229,10 @@ impl EipClient {
                 self.diagnostic_counters
                     .schema_type_contradictions
                     .fetch_add(1, Ordering::Relaxed);
-                if !self.detect_bool_array_path(base_array_name).await? {
+                if !self
+                    .detect_bool_array_path_for_write(base_array_name)
+                    .await?
+                {
                     let tag_name = format!("{base_array_name}[{index}]");
                     return self
                         .write_tag_direct(&tag_name, &PlcValue::Bool(bool_value))
@@ -4693,6 +4758,27 @@ mod array_type_cache_tests {
         assert_eq!(client.cached_array_is_packed_bool("BoolArray"), Some(true));
         assert_eq!(client.cached_array_is_packed_bool("DintArray"), Some(false));
         assert_eq!(client.cached_array_is_packed_bool("UnknownArray"), None);
+    }
+
+    #[test]
+    fn declarations_fill_the_cache_but_never_override_a_probed_kind() {
+        let client = EipClient::new_unconnected_for_testing();
+        let cloned = client.clone();
+
+        client.cache_array_is_packed_bool("ProbedArray", false);
+        client.declare_array_kind("ProbedArray", super::ArrayKind::PackedBool);
+        client.declare_array_kind("DeclaredArray", super::ArrayKind::PackedBool);
+        client.declare_array_kind("DeclaredArray", super::ArrayKind::Ordinary);
+
+        assert_eq!(
+            client.cached_array_is_packed_bool("ProbedArray"),
+            Some(false)
+        );
+        assert_eq!(
+            cloned.cached_array_is_packed_bool("DeclaredArray"),
+            Some(false),
+            "a later declaration replaces an earlier one, and clones share it"
+        );
     }
 
     #[test]

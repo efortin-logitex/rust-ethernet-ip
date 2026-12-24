@@ -1991,3 +1991,20 @@ Sources used:
 - `docs/agents/evals/cases.toml`
 - `docs/validation/manifests/`
 - `.github/workflows/ci.yml`
+
+## [2026-12-14] ingest | Caller-declared array kinds for the array-kind cache
+
+- Updated `wiki/investigations/array-type-cache-lifecycle.md`: applications can
+  declare packed-BOOL or ordinary arrays to skip the first read probe; reads
+  trust declarations behind response type checks, writes keep probing.
+- Recorded CompactLogix 5380 firmware-36 round-trip measurements: a cold array
+  element read drops from 2 to 1 round trips, a cold five-array batch from 6
+  to 1. A packed `BOOL[64]` element read drops from 2 to 1 and a mixed batch
+  from 3 to 1.
+
+Sources used:
+
+- `src/client.rs`
+- `src/client/batch_exec.rs`
+- `tests/plc_sim_tests.rs`
+- `docs/validation/2026-12-14_5069-L310ER_fw36_declared-array-kinds.md`

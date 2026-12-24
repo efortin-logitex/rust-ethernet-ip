@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added `EipClient::declare_array_kind` and `ArrayKind` so an application that
+  knows its tags' layout can declare whether an array is a packed `BOOL[]` or
+  an ordinary array. Reads, single and batched, then skip the type probe on the
+  first access to each array: a cold read of an array element drops from 2 CIP
+  round trips to 1, and a cold batch no longer sends one probe per distinct
+  array first (6 round trips to 1 for five arrays, measured on hardware). Read
+  replies are still type-checked, so a wrong declaration never returns wrong
+  data: each read it affects takes the existing recovery path once, after
+  which the cache holds the controller's answer. On a controller that answers
+  a packet with a failed service with `0x1E`, as a CompactLogix 5380 does, the
+  batch recovery needs the `0x1E` fix listed under Fixed. A BOOL
+  element write still type-checks its 32-bit word before changing it, and
+  other writes do not use the declaration. Declarations are cleared by
+  `refresh_schema()` and route changes, like the rest of the array-kind cache.
+
 ### Changed
 
 - `read_array_range` reads the range with Read Tag Fragmented (`0x52`)

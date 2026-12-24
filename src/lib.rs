@@ -150,7 +150,9 @@ pub mod version;
 
 // Re-export commonly used items
 pub use batch::{BatchConfig, BatchError, BatchOperation, BatchResult};
-pub use client::{Backoff, Client, ConnectionEvent, EipClient, RetryClient, RetryPolicy};
+pub use client::{
+    ArrayKind, Backoff, Client, ConnectionEvent, EipClient, RetryClient, RetryPolicy,
+};
 #[expect(
     deprecated,
     reason = "CODEX-AQ intentionally re-exports ProductionConfig for 1.x compatibility"

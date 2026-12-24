@@ -23,13 +23,13 @@ const CIP_REPLY_WRITE_TAG_FRAGMENTED: u8 = 0xD3;
 const CIP_REPLY_GET_ATTRIBUTE_LIST: u8 = 0x83;
 const CIP_REPLY_MULTIPLE_SERVICE_PACKET: u8 = 0x8A;
 const CIP_STATUS_EMBEDDED_SERVICE_ERROR: u8 = 0x1E;
+const CIP_STATUS_PATH_DESTINATION_UNKNOWN: u8 = 0x05;
 
 const CIP_STATUS_SUCCESS: u8 = 0x00;
 const CIP_STATUS_CONNECTION_FAILURE: u8 = 0x01;
 const CIP_STATUS_PATH_SEGMENT_ERROR: u8 = 0x04;
 const CIP_STATUS_PARTIAL_TRANSFER: u8 = 0x06;
 const CIP_STATUS_EXTENDED_ERROR: u8 = 0xFF;
-const CIP_STATUS_PATH_DESTINATION_UNKNOWN: u8 = 0x05;
 const CIP_EXT_STATUS_TYPE_MISMATCH: u16 = 0x2107;
 
 const CIP_TYPE_BOOL: u16 = 0x00C1;
@@ -1405,10 +1405,28 @@ fn build_value_response(
         TagValue::Array(items) => {
             let start = element_index.unwrap_or(0);
             let count = requested_count.max(1);
+            // A packed BOOL[] is addressed by DWORD index. An index past the
+            // end answers general status 0x05: captured on a CompactLogix 5380
+            // for a BOOL[] read as an ordinary element, assumed the same for
+            // ordinary arrays.
+            let is_packed_bool = matches!(items.first(), Some(TagValue::Bool(_)));
+            let in_range = if is_packed_bool {
+                start * 32 < items.len()
+            } else {
+                start < items.len()
+            };
+            if !in_range {
+                return build_cip_error_reply(CIP_REPLY_READ, CIP_STATUS_PATH_DESTINATION_UNKNOWN);
+            }
             let subset: Vec<TagValue> = items.iter().skip(start).take(count).cloned().collect();
-            if subset.is_empty() {
+            if subset.is_empty() && !is_packed_bool {
                 return build_value_response(TagValue::Dint(0), None, 1);
             }
+            let subset = if is_packed_bool {
+                vec![TagValue::Bool(false)]
+            } else {
+                subset
+            };
 
             match &subset[0] {
                 TagValue::Bool(_) => {
