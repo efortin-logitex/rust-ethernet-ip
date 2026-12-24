@@ -1240,6 +1240,146 @@ async fn wrong_packed_bool_declaration_recovers_when_the_dword_read_fails() {
 }
 
 #[tokio::test]
+async fn dint_bit_write_keeps_a_bit_the_program_sets_meanwhile() {
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    let start = sim.dint_value("DINT_TAG").expect("DINT_TAG");
+    // The program sets bit 20 right after the client's type-check read.
+    sim.set_bit_after_read("DINT_TAG", 0, 20);
+
+    client
+        .write_tag("DINT_TAG.3", PlcValue::Bool(true))
+        .await
+        .expect("bit write");
+
+    assert_eq!(
+        sim.dint_value("DINT_TAG"),
+        Some(start | (1 << 20) | (1 << 3))
+    );
+}
+
+#[tokio::test]
+async fn bool_array_element_write_keeps_a_bit_the_program_sets_meanwhile() {
+    // BOOL_ARRAY[i] starts true when i % 3 == 0, so element 2 starts false.
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    // Skip the kind probe; fire after the read of the element's DWORD.
+    sim.set_bit_after_read("BOOL_ARRAY", 1, 2);
+
+    client
+        .write_tag("BOOL_ARRAY[4]", PlcValue::Bool(true))
+        .await
+        .expect("element write");
+
+    client.refresh_schema().await;
+    for (index, expected) in [(2, true), (3, true), (4, true), (5, false)] {
+        assert_eq!(
+            client
+                .read_tag(&format!("BOOL_ARRAY[{index}]"))
+                .await
+                .expect("read back"),
+            PlcValue::Bool(expected),
+            "BOOL_ARRAY[{index}]"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bit_write_to_a_dint_array_element_changes_only_that_bit() {
+    // DINT_ARRAY[i] = (i + 1) * 10, so element 2 is 30 (0b11110).
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+
+    client
+        .write_tag("DINT_ARRAY[2].0", PlcValue::Bool(true))
+        .await
+        .expect("set bit");
+    client
+        .write_tag("DINT_ARRAY[2].4", PlcValue::Bool(false))
+        .await
+        .expect("clear bit");
+
+    client.refresh_schema().await;
+    for (index, expected) in [(1, 20), (2, (30 | 1) & !16), (3, 40)] {
+        assert_eq!(
+            client
+                .read_tag(&format!("DINT_ARRAY[{index}]"))
+                .await
+                .expect("read back"),
+            PlcValue::Dint(expected),
+            "DINT_ARRAY[{index}]"
+        );
+    }
+    assert_eq!(sim.write_count("DINT_ARRAY"), 2, "two masked writes");
+}
+
+#[tokio::test]
+async fn dint_bit_write_on_a_real_is_refused_and_leaves_it_unchanged() {
+    // A controller applies 0x4E masks to a REAL's bits, so the type check
+    // must stay in front of the masked write.
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    sim.replace_with_real("DINT_TAG", 1.5);
+
+    let error = client
+        .write_tag("DINT_TAG.1", PlcValue::Bool(true))
+        .await
+        .expect_err("bit write on a REAL");
+    assert!(
+        matches!(error, EtherNetIpError::DataTypeMismatch { .. }),
+        "{error:?}"
+    );
+    assert_eq!(
+        client.read_tag("DINT_TAG").await.expect("read"),
+        PlcValue::Real(1.5)
+    );
+}
+
+#[tokio::test]
+async fn bit_writes_fall_back_when_read_modify_write_is_unsupported() {
+    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
+        reject_read_modify_write: true,
+        ..SimBehavior::default()
+    })
+    .await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    let start = sim.dint_value("DINT_TAG").expect("DINT_TAG");
+
+    let before = sim.send_rr_count();
+    client
+        .write_tag("DINT_TAG.3", PlcValue::Bool(true))
+        .await
+        .expect("first bit write");
+    let first = sim.send_rr_count() - before;
+    let before = sim.send_rr_count();
+    client
+        .write_tag("DINT_TAG.5", PlcValue::Bool(true))
+        .await
+        .expect("second bit write");
+    let second = sim.send_rr_count() - before;
+    client
+        .write_tag("BOOL_ARRAY[4]", PlcValue::Bool(true))
+        .await
+        .expect("element write");
+
+    assert_eq!(
+        sim.dint_value("DINT_TAG"),
+        Some(start | (1 << 3) | (1 << 5))
+    );
+    assert_eq!(
+        client.read_tag("BOOL_ARRAY[4]").await.expect("read back"),
+        PlcValue::Bool(true)
+    );
+    // Read, refused 0x4E, whole-word write; then the refusal is remembered.
+    assert_eq!((first, second), (3, 2));
+}
+
+#[tokio::test]
 async fn batch_stops_after_a_0x1e_packet_when_continue_on_error_is_off() {
     // The simulator answers a packet with a failed service with 0x1E, like a
     // CompactLogix 5380. With continue_on_error off, the packet fails as a

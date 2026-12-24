@@ -15,6 +15,10 @@ const CIP_READ_TAG_FRAGMENTED: u8 = 0x52;
 const CIP_WRITE_TAG_FRAGMENTED: u8 = 0x53;
 const CIP_GET_ATTRIBUTE_LIST: u8 = 0x03;
 const CIP_MULTIPLE_SERVICE_PACKET: u8 = 0x0A;
+const CIP_READ_MODIFY_WRITE: u8 = 0x4E;
+const CIP_REPLY_READ_MODIFY_WRITE: u8 = 0xCE;
+const CIP_STATUS_INVALID_PARAMETER: u8 = 0x03;
+const CIP_STATUS_SERVICE_NOT_SUPPORTED: u8 = 0x08;
 
 const CIP_REPLY_READ: u8 = 0xCC;
 const CIP_REPLY_WRITE: u8 = 0xCD;
@@ -118,6 +122,9 @@ pub struct SimBehavior {
     /// routed; unwrapped (direct) requests are still served. Exercises the
     /// client's direct SendRRData fallback.
     pub reject_unrouted_unconnected_send: bool,
+    /// When true, Read Modify Write Tag (0x4E) is refused with status 0x08
+    /// (service not supported), as a controller without the service would.
+    pub reject_read_modify_write: bool,
     /// Forces the general status of every Multiple Service Packet reply.
     /// `Some(0x00)` keeps success even when an embedded service failed, as
     /// some controllers answer; any other value replaces the 0x1E/0x00 a
@@ -144,6 +151,9 @@ struct SimRuntimeBehavior {
     send_rr_count: AtomicUsize,
     read_counts: Mutex<HashMap<String, usize>>,
     write_counts: Mutex<HashMap<String, usize>>,
+    /// One-shot: after the next read of the tag, set this bit of the word
+    /// (scalar DINT) or element (BOOL array), as a program scan would.
+    set_bit_after_read: Mutex<Option<(String, u32, usize)>>,
 }
 
 impl SimRuntimeBehavior {
@@ -153,6 +163,7 @@ impl SimRuntimeBehavior {
             send_rr_count: AtomicUsize::new(0),
             read_counts: Mutex::new(HashMap::new()),
             write_counts: Mutex::new(HashMap::new()),
+            set_bit_after_read: Mutex::new(None),
         }
     }
 
@@ -353,6 +364,34 @@ impl SimulatedPlc {
     #[allow(dead_code)]
     pub fn write_count(&self, tag_name: &str) -> usize {
         self.behavior.write_count(tag_name)
+    }
+
+    /// Right after the read of `tag_name` that follows `skip_reads` others is
+    /// answered, sets `bit` of the scalar DINT (or element `bit` of a BOOL
+    /// array), modelling the program changing the word between a client's
+    /// read and its write.
+    #[allow(dead_code)]
+    pub fn set_bit_after_read(&self, tag_name: &str, skip_reads: usize, bit: u32) {
+        *self.behavior.set_bit_after_read.lock().expect("hook lock") =
+            Some((tag_name.to_string(), bit, skip_reads));
+    }
+
+    /// Current value of a scalar DINT tag.
+    #[allow(dead_code)]
+    pub fn dint_value(&self, tag_name: &str) -> Option<i32> {
+        match self.tags.lock().expect("tag lock").get(tag_name) {
+            Some(TagValue::Dint(value)) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Replaces a tag with a REAL while the simulator remains online.
+    #[allow(dead_code)]
+    pub fn replace_with_real(&self, tag_name: &str, value: f32) {
+        self.tags
+            .lock()
+            .expect("tag lock")
+            .insert(tag_name.to_string(), TagValue::Real(value));
     }
 
     /// Number of SendRRData requests received so far, i.e. CIP round trips.
@@ -562,6 +601,9 @@ fn build_cip_response(
         CIP_WRITE_TAG_FRAGMENTED => handle_write_fragmented(payload, tags, behavior),
         CIP_GET_ATTRIBUTE_LIST => build_get_attribute_list_response(payload, tags, behavior),
         CIP_MULTIPLE_SERVICE_PACKET => build_multiple_service_response(payload, tags, behavior),
+        CIP_READ_MODIFY_WRITE => {
+            handle_read_modify_write(&extract_cip_request(payload), tags, behavior)
+        }
         _ => vec![CIP_REPLY_READ, 0x00, 0x01, 0x00],
     }
 }
@@ -670,11 +712,34 @@ fn build_read_response_from_cip_request(
         );
     }
 
-    let tags_guard = tags.lock().expect("tag lock");
+    let mut tags_guard = tags.lock().expect("tag lock");
     let Some(value) = tags_guard.get(&tag_name).cloned() else {
         return build_cip_error_reply(CIP_REPLY_READ, CIP_STATUS_PATH_SEGMENT_ERROR);
     };
-    build_value_response(value, element_index, requested_count)
+    let response = build_value_response(value, element_index, requested_count);
+    let hook = {
+        let mut hook = behavior.set_bit_after_read.lock().expect("hook lock");
+        match hook.as_mut() {
+            Some((name, _, skip)) if *name == tag_name && *skip > 0 => {
+                *skip -= 1;
+                None
+            }
+            Some((name, _, _)) if *name == tag_name => hook.take(),
+            _ => None,
+        }
+    };
+    if let Some((_, bit, _)) = hook {
+        match tags_guard.get_mut(&tag_name) {
+            Some(TagValue::Dint(word)) => *word |= 1i32 << bit,
+            Some(TagValue::Array(items)) => {
+                if let Some(item @ TagValue::Bool(_)) = items.get_mut(bit as usize) {
+                    *item = TagValue::Bool(true);
+                }
+            }
+            _ => {}
+        }
+    }
+    response
 }
 
 fn extract_cip_service(payload: &[u8]) -> Option<u8> {
@@ -1302,6 +1367,7 @@ fn build_multiple_service_response(
         let reply = match service_request[0] {
             CIP_READ_TAG => build_read_response_from_cip_request(service_request, tags, behavior),
             CIP_WRITE_TAG => handle_write_cip_request(service_request, tags, behavior),
+            CIP_READ_MODIFY_WRITE => handle_read_modify_write(service_request, tags, behavior),
             _ => build_cip_error_reply(CIP_REPLY_READ, CIP_STATUS_PATH_SEGMENT_ERROR),
         };
         replies.push(reply);
@@ -1643,6 +1709,95 @@ fn tag_instance_id(tag_name: &str) -> u32 {
     }
 }
 
+/// Read Modify Write Tag (0x4E) as a CompactLogix 5380 (firmware 36) answers
+/// it: `[mask size: UINT][OR mask][AND mask]`. Only the mask size is checked
+/// against the target's size (larger is refused with 0x03, smaller applies to
+/// the low bytes); the data type is not, so a REAL's bits are modified too.
+fn handle_read_modify_write(
+    cip_request: &[u8],
+    tags: &Arc<Mutex<HashMap<String, TagValue>>>,
+    behavior: &Arc<SimRuntimeBehavior>,
+) -> Vec<u8> {
+    if behavior.config.reject_read_modify_write {
+        return build_cip_error_reply(
+            CIP_REPLY_READ_MODIFY_WRITE,
+            CIP_STATUS_SERVICE_NOT_SUPPORTED,
+        );
+    }
+    let Some((tag_name, element_index)) = parse_tag_and_path(cip_request) else {
+        return build_cip_error_reply(CIP_REPLY_READ_MODIFY_WRITE, CIP_STATUS_PATH_SEGMENT_ERROR);
+    };
+    let tag_name = canonical_tag_name(tags, tag_name);
+    let write_count = behavior.record_write(&tag_name);
+    if behavior.should_fail_write(&tag_name, write_count) {
+        return build_cip_error_reply(CIP_REPLY_READ_MODIFY_WRITE, CIP_STATUS_PATH_SEGMENT_ERROR);
+    }
+    let path_end = 2 + cip_request.get(1).copied().unwrap_or(0) as usize * 2;
+    let Some(size_bytes) = cip_request.get(path_end..path_end + 2) else {
+        return build_cip_error_reply(CIP_REPLY_READ_MODIFY_WRITE, CIP_STATUS_INVALID_PARAMETER);
+    };
+    let mask_size = u16::from_le_bytes([size_bytes[0], size_bytes[1]]) as usize;
+    if mask_size > 8 {
+        return build_cip_error_reply(CIP_REPLY_READ_MODIFY_WRITE, CIP_STATUS_INVALID_PARAMETER);
+    }
+    let masks_start = path_end + 2;
+    let (Some(or_bytes), Some(and_bytes)) = (
+        cip_request.get(masks_start..masks_start + mask_size),
+        cip_request.get(masks_start + mask_size..masks_start + 2 * mask_size),
+    ) else {
+        return build_cip_error_reply(CIP_REPLY_READ_MODIFY_WRITE, CIP_STATUS_INVALID_PARAMETER);
+    };
+    let mut or_mask = [0u8; 8];
+    let mut and_mask = [0xFFu8; 8];
+    or_mask[..mask_size].copy_from_slice(or_bytes);
+    and_mask[..mask_size].copy_from_slice(and_bytes);
+    let apply = |value: u64, width: usize| -> Option<u64> {
+        if mask_size > width {
+            return None;
+        }
+        Some((value & u64::from_le_bytes(and_mask)) | u64::from_le_bytes(or_mask))
+    };
+
+    let mut tags = tags.lock().expect("tag lock");
+    let Some(target) = tags.get_mut(&tag_name) else {
+        return build_cip_error_reply(CIP_REPLY_READ_MODIFY_WRITE, CIP_STATUS_PATH_SEGMENT_ERROR);
+    };
+    let applied = match (target, element_index) {
+        (TagValue::Array(items), Some(index))
+            if matches!(items.first(), Some(TagValue::Bool(_))) =>
+        {
+            let word = bool_array_dword(items, index) as u64;
+            apply(word, 4).map(|word| write_bool_array_dword(items, index, word as u32))
+        }
+        (TagValue::Array(items), Some(index)) => items
+            .get_mut(index)
+            .and_then(|item| apply_read_modify_write(item, &apply)),
+        (value, None) => apply_read_modify_write(value, &apply),
+        _ => None,
+    };
+    match applied {
+        Some(true) => vec![CIP_REPLY_READ_MODIFY_WRITE, 0x00, CIP_STATUS_SUCCESS, 0x00],
+        _ => build_cip_error_reply(CIP_REPLY_READ_MODIFY_WRITE, CIP_STATUS_INVALID_PARAMETER),
+    }
+}
+
+fn apply_read_modify_write(
+    value: &mut TagValue,
+    apply: &impl Fn(u64, usize) -> Option<u64>,
+) -> Option<bool> {
+    match value {
+        // The 5380 keeps a BOOL in bit 0: other mask bits have no effect.
+        TagValue::Bool(flag) => apply(u64::from(*flag), 1).map(|v| *flag = v & 1 != 0),
+        TagValue::Sint(v) => apply(*v as u8 as u64, 1).map(|n| *v = n as u8 as i8),
+        TagValue::Int(v) => apply(*v as u16 as u64, 2).map(|n| *v = n as u16 as i16),
+        TagValue::Dint(v) => apply(*v as u32 as u64, 4).map(|n| *v = n as u32 as i32),
+        TagValue::Lint(v) => apply(*v as u64, 8).map(|n| *v = n as i64),
+        TagValue::Real(v) => apply(v.to_bits() as u64, 4).map(|n| *v = f32::from_bits(n as u32)),
+        _ => None,
+    }
+    .map(|()| true)
+}
+
 fn bool_array_dword(items: &[TagValue], dword_index: usize) -> u32 {
     let start = dword_index * 32;
     let mut dword = 0u32;
@@ -1783,6 +1938,7 @@ mod tests {
             send_rr_count: AtomicUsize::new(0),
             read_counts: Mutex::new(HashMap::new()),
             write_counts: Mutex::new(HashMap::new()),
+            set_bit_after_read: Mutex::new(None),
         });
         let request = atomic_string_write_request("STRING_TAG", "OldShape");
 
