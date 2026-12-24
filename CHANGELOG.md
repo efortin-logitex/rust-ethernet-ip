@@ -33,7 +33,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of the same word between the read and the write. The read stays, because it
   is what refuses a bit write to a REAL: the controller applies `0x4E` masks
   to a REAL's bits too. Controllers without `0x4E` keep the whole-word write.
-  Batched BOOL writes are unchanged.
+  Batched packed BOOL element writes use `0x4E` the same way, after one read
+  per DWORD checks its type; a controller that refuses the service gets each
+  refused operation sent again individually as a whole-word write. Each
+  `0x4E` request carries only its own bit, so writes to the same DWORD share
+  a packet again: a batch that sets k bits of one word costs one read and one
+  packet. The dependent, one-per-packet whole-word path listed under Fixed
+  applies only once the controller is known to refuse `0x4E`.
 
 - Reads of a tag larger than one reply now start with Read Tag Fragmented
   (`0x52`) once the tag is known to need it. A plain Read Tag of such a
@@ -65,7 +71,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operation now gets its own result, as the batch API documents, when
   `BatchConfig::continue_on_error` is `true` (the default). With it set to
   `false`, a `0x1E` reply still fails the packet and stops the batch, as
-  before. Replies with general status `0x00` are handled as before.
+  before. Replies with general status `0x00` are handled as before. A
+  `0x1E` packet whose failed operations were all recovered by the client (a
+  schema-drift read, or a packed BOOL write the controller refused with
+  `0x08`) does not fail.
 
 - Fixed `execute_batch` losing BOOL writes when several elements of a packed
   `BOOL[]` that share one 32-bit word were written in the same batch. Each

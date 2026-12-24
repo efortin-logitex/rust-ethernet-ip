@@ -72,12 +72,36 @@ The DINT member was unchanged by the BOOL member writes, `0x4E` was never
 refused, and every value was back to zero at the end. A bit of a DINT array
 element (`<dint array>[2].5`) is covered by a simulator test only.
 
+## Batched Writes
+
+With batched packed BOOL writes also sent as `0x4E` (one read per DWORD kept
+as the type check), one `execute_batch` changed ten bits of the `BOOL[64]`
+across both DWORDs (bits 0, 1, 32, 33 and 63 cleared; 2, 3, 4, 34 and 35 set),
+and a second batch restored them. The controller accepted `0x4E` inside the
+Multiple Service Packet; the client never fell back to whole-DWORD writes.
+
+| Step | Expected | Read back raw |
+|---|---|---|
+| Change batch | `800000BC 4000010C` | `800000BC 4000010C` |
+| Restore batch | `800000A3 C0000103` | `800000A3 C0000103` |
+
+Rechecked after the first review (case-insensitive pending DWORDs,
+`continue_on_error` handling), from a captured raw start of
+`00000000 00000000`: one batch set the ten pattern bits (0, 1, 5, 7, 31, 32,
+33, 40, 62, 63) and read back `800000A3 C0000103`; a second batch cleared
+them and read back `00000000 00000000`, the captured start.
+
 ## Not Covered
 
+- Later revisions, simulator only: the narrowed `0x1E` handling (a packet fails
+  without `continue_on_error` only when a failure was not recovered), and the
+  whole-DWORD path's dependent writes (one per packet, built from the
+  controller-confirmed value), which apply only once a controller is known to
+  refuse `0x4E`. The `0x4E` path checked here still sends one type-check read
+  and one packet per DWORD.
 - Atomicity against a program writing the same word between the read and the
   write: the test tags are not written by the program, so this is covered by
   simulator tests that change another bit between the two requests.
-- Batched BOOL writes: unchanged by this change.
 
 ## Restore Confirmation
 

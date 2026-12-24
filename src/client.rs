@@ -50,8 +50,8 @@ const CIP_STATUS_PARTIAL_TRANSFER: u8 = 0x06;
 const CIP_STATUS_UNCONNECTED_SEND_REFUSED: u8 = 0x01;
 /// Read Modify Write Tag service (1756-PM020): applies OR and AND masks to a
 /// tag in the controller, in one request.
-const READ_MODIFY_WRITE_TAG: u8 = 0x4E;
-const CIP_STATUS_SERVICE_NOT_SUPPORTED: u8 = 0x08;
+pub(crate) const READ_MODIFY_WRITE_TAG: u8 = 0x4E;
+pub(crate) const CIP_STATUS_SERVICE_NOT_SUPPORTED: u8 = 0x08;
 
 #[derive(Debug)]
 struct TagListPage {
@@ -2307,40 +2307,63 @@ impl EipClient {
         }
     }
 
+    /// Turns a one-element Read Tag request for a 4-byte target into a Read
+    /// Modify Write Tag request with 32-bit OR and AND masks:
+    /// `[0x4C][path words][path][count]` becomes
+    /// `[0x4E][path words][path][mask size: UINT][OR mask][AND mask]`.
+    pub(crate) fn read_modify_write_request(
+        mut read_request: Vec<u8>,
+        or_mask: u32,
+        and_mask: u32,
+    ) -> Vec<u8> {
+        read_request.truncate(read_request.len().saturating_sub(2));
+        read_request[0] = READ_MODIFY_WRITE_TAG;
+        read_request.extend_from_slice(&4u16.to_le_bytes());
+        read_request.extend_from_slice(&or_mask.to_le_bytes());
+        read_request.extend_from_slice(&and_mask.to_le_bytes());
+        read_request
+    }
+
+    /// True until the controller has answered Read Modify Write Tag as
+    /// unsupported.
+    pub(crate) fn read_modify_write_supported(&self) -> bool {
+        !self.read_modify_write_unsupported.load(Ordering::Relaxed)
+    }
+
+    /// Remembers that the controller answered Read Modify Write Tag as
+    /// unsupported, and logs it once: bit writes then fall back to whole-word
+    /// writes.
+    pub(crate) fn mark_read_modify_write_unsupported(&self) {
+        if !self
+            .read_modify_write_unsupported
+            .swap(true, Ordering::Relaxed)
+        {
+            tracing::warn!(
+                "controller does not support Read Modify Write Tag (0x4E); bit writes \
+                 fall back to whole-word writes, which can overwrite bits the program \
+                 changes meanwhile, until the route changes or refresh_schema() runs"
+            );
+        }
+    }
+
     /// Sends Read Modify Write Tag (0x4E) with 32-bit OR and AND masks to the
     /// path of `read_request`, a one-element Read Tag request for a 4-byte
     /// target. Returns `Ok(false)`, with nothing written, when the controller
     /// does not support the service; that answer is remembered.
     async fn send_read_modify_write(
         &mut self,
-        mut read_request: Vec<u8>,
+        read_request: Vec<u8>,
         or_mask: u32,
         and_mask: u32,
     ) -> crate::error::Result<bool> {
         if self.read_modify_write_unsupported.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        // [0x4C][path words][path][element count: UINT] becomes
-        // [0x4E][path words][path][mask size: UINT][OR mask][AND mask].
-        read_request.truncate(read_request.len().saturating_sub(2));
-        read_request[0] = READ_MODIFY_WRITE_TAG;
-        read_request.extend_from_slice(&4u16.to_le_bytes());
-        read_request.extend_from_slice(&or_mask.to_le_bytes());
-        read_request.extend_from_slice(&and_mask.to_le_bytes());
-
-        let response = self.send_cip_request(&read_request).await?;
+        let request = Self::read_modify_write_request(read_request, or_mask, and_mask);
+        let response = self.send_cip_request(&request).await?;
         let cip_data = self.extract_cip_from_response(&response)?;
         if cip_data.get(2).copied() == Some(CIP_STATUS_SERVICE_NOT_SUPPORTED) {
-            if !self
-                .read_modify_write_unsupported
-                .swap(true, Ordering::Relaxed)
-            {
-                tracing::warn!(
-                    "controller does not support Read Modify Write Tag (0x4E); bit writes \
-                     fall back to whole-word writes, which can overwrite bits the program \
-                     changes meanwhile, until the route changes or refresh_schema() runs"
-                );
-            }
+            self.mark_read_modify_write_unsupported();
             return Ok(false);
         }
         self.check_cip_error(&cip_data)?;
