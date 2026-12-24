@@ -29,6 +29,7 @@ const CIP_STATUS_CONNECTION_FAILURE: u8 = 0x01;
 const CIP_STATUS_PATH_SEGMENT_ERROR: u8 = 0x04;
 const CIP_STATUS_PARTIAL_TRANSFER: u8 = 0x06;
 const CIP_STATUS_EXTENDED_ERROR: u8 = 0xFF;
+const CIP_STATUS_PATH_DESTINATION_UNKNOWN: u8 = 0x05;
 const CIP_EXT_STATUS_TYPE_MISMATCH: u16 = 0x2107;
 
 const CIP_TYPE_BOOL: u16 = 0x00C1;
@@ -870,16 +871,34 @@ fn handle_write_cip_request(
     };
 
     let mut tags = tags.lock().expect("tag lock");
-    if let Some(index) = element_index
-        && let Some(TagValue::Array(items)) = tags.get_mut(&tag_name)
-        && index < items.len()
-    {
-        items[index] = value;
-        return build_cip_ok_write_reply();
+    let target = match (tags.get_mut(&tag_name), element_index) {
+        (Some(TagValue::Array(items)), Some(index)) => match items.get_mut(index) {
+            Some(item) => Some(item),
+            None => {
+                return build_cip_error_reply(CIP_REPLY_WRITE, CIP_STATUS_PATH_DESTINATION_UNKNOWN);
+            }
+        },
+        (target, _) => target,
+    };
+    match target {
+        // A 5069-L310ER refuses a Write Tag whose data type is not the stored
+        // type, even for a type of the same size (raw reply `CD 00 FF 01 07 21`).
+        // Packed BOOL arrays only accept DWORD data, handled above.
+        Some(TagValue::Bool(_)) if element_index.is_some() => {
+            build_cip_extended_error_reply(CIP_REPLY_WRITE, CIP_EXT_STATUS_TYPE_MISMATCH)
+        }
+        Some(stored) if std::mem::discriminant(stored) != std::mem::discriminant(&value) => {
+            build_cip_extended_error_reply(CIP_REPLY_WRITE, CIP_EXT_STATUS_TYPE_MISMATCH)
+        }
+        Some(stored) => {
+            *stored = value;
+            build_cip_ok_write_reply()
+        }
+        None => {
+            tags.insert(tag_name, value);
+            build_cip_ok_write_reply()
+        }
     }
-
-    tags.insert(tag_name, value);
-    build_cip_ok_write_reply()
 }
 
 fn build_cip_ok_write_reply() -> Vec<u8> {

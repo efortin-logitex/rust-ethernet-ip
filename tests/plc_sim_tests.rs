@@ -283,6 +283,128 @@ async fn simulated_plc_read_write_dint_array_element() {
 }
 
 #[tokio::test]
+async fn array_element_write_of_another_type_is_refused() {
+    for value in [PlcValue::Real(1.0), PlcValue::Lint((1 << 32) + 6)] {
+        let sim = SimulatedPlc::start().await;
+        let addr = format!("{}", sim.address);
+        let mut client = EipClient::connect(&addr).await.expect("connect");
+
+        let error = client
+            .write_tag("DINT_ARRAY[1]", value.clone())
+            .await
+            .expect_err("the array stores DINT elements");
+        assert!(error.to_string().contains("0x2107"), "{value:?}: {error}");
+
+        for (index, stored) in [(1, 20), (2, 30)] {
+            assert_eq!(
+                client
+                    .read_tag(&format!("DINT_ARRAY[{index}]"))
+                    .await
+                    .expect("read"),
+                PlcValue::Dint(stored),
+                "{value:?} must leave element {index} unchanged"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn array_element_write_needs_no_read() {
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+
+    for value in [55, 56] {
+        client
+            .write_tag("DINT_ARRAY[1]", PlcValue::Dint(value))
+            .await
+            .expect("write");
+    }
+
+    assert_eq!(sim.write_count("DINT_ARRAY"), 2);
+    assert_eq!(sim.read_count("DINT_ARRAY"), 0);
+}
+
+#[tokio::test]
+async fn bool_array_element_write_probes_the_array_once() {
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+
+    for index in [5, 35] {
+        client
+            .write_tag(&format!("BOOL_ARRAY[{index}]"), PlcValue::Bool(true))
+            .await
+            .expect("write");
+    }
+
+    // One type probe, then one DWORD read for each write.
+    assert_eq!(sim.read_count("BOOL_ARRAY"), 3);
+}
+
+#[tokio::test]
+async fn array_element_write_accepts_the_other_signedness() {
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+
+    client
+        .write_tag("DINT_ARRAY[1]", PlcValue::Udint(4_000_000_000))
+        .await
+        .expect("same width, other signedness");
+
+    assert_eq!(
+        client.read_tag("DINT_ARRAY[1]").await.expect("read"),
+        PlcValue::Dint(4_000_000_000_u32 as i32)
+    );
+}
+
+#[tokio::test]
+async fn non_bool_write_to_a_bool_array_element_is_refused() {
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+
+    let before = client.read_tag("BOOL_ARRAY[1]").await.expect("read");
+    client
+        .write_tag("BOOL_ARRAY[1]", PlcValue::Dint(-1))
+        .await
+        .expect_err("a BOOL array element only takes a BOOL");
+
+    assert_eq!(
+        client.read_tag("BOOL_ARRAY[1]").await.expect("read"),
+        before
+    );
+    assert_eq!(
+        client.read_tag("BOOL_ARRAY[32]").await.expect("read"),
+        PlcValue::Bool(false)
+    );
+}
+
+#[tokio::test]
+async fn bool_write_follows_an_array_that_became_a_bool_array() {
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+
+    client
+        .read_tag("DINT_ARRAY[1]")
+        .await
+        .expect("cache as DINT");
+    sim.replace_with_bool_array("DINT_ARRAY", [false; 64]);
+
+    client
+        .write_tag("DINT_ARRAY[33]", PlcValue::Bool(true))
+        .await
+        .expect("write");
+
+    assert_eq!(
+        client.read_tag("DINT_ARRAY[33]").await.expect("read"),
+        PlcValue::Bool(true)
+    );
+}
+
+#[tokio::test]
 async fn simulated_plc_write_array_element_member_preserves_member_suffix() {
     let sim = SimulatedPlc::start().await;
     let addr = format!("{}", sim.address);
