@@ -112,6 +112,11 @@ pub struct SimBehavior {
     /// route (CODEX-BJ), where the per-tag symbolic request was rejected
     /// universally while plain reads and bulk discovery both succeeded.
     pub reject_get_attribute_list: bool,
+    /// When true, an Unconnected Send without a route path is refused with
+    /// `0xD2` status `0x01`, as a CompactLogix 5380 does when no CPU slot is
+    /// routed; unwrapped (direct) requests are still served. Exercises the
+    /// client's direct SendRRData fallback.
+    pub reject_unrouted_unconnected_send: bool,
     /// Forces the general status of every Multiple Service Packet reply.
     /// `Some(0x00)` keeps success even when an embedded service failed, as
     /// some controllers answer; any other value replaces the 0x1E/0x00 a
@@ -313,6 +318,15 @@ impl SimulatedPlc {
                         .collect(),
                 ),
             ),
+            (
+                // 800 data bytes: a full range read needs two 492-byte fragments.
+                "LARGE_REAL_ARRAY".to_string(),
+                TagValue::Array(
+                    (0..200)
+                        .map(|index| TagValue::Real(index as f32 * 0.5))
+                        .collect(),
+                ),
+            ),
         ])));
 
         tokio::spawn(run_server(
@@ -457,7 +471,13 @@ async fn handle_connection(
                     continue;
                 }
 
-                let cip_response = build_cip_response(&payload, &tags, &behavior);
+                let cip_response = if behavior.config.reject_unrouted_unconnected_send
+                    && is_unrouted_unconnected_send(&payload)
+                {
+                    vec![0xD2, 0x00, CIP_STATUS_CONNECTION_FAILURE, 0x00]
+                } else {
+                    build_cip_response(&payload, &tags, &behavior)
+                };
                 let response_context = if behavior
                     .config
                     .corrupt_sender_context_after
@@ -648,32 +668,7 @@ fn build_read_response_from_cip_request(
 }
 
 fn extract_cip_service(payload: &[u8]) -> Option<u8> {
-    if payload.len() < 8 {
-        return None;
-    }
-
-    let item_count = u16::from_le_bytes([payload[6], payload[7]]);
-    let mut pos = 8;
-    for _ in 0..item_count {
-        if pos + 4 > payload.len() {
-            return None;
-        }
-        let item_type = u16::from_le_bytes([payload[pos], payload[pos + 1]]);
-        let item_len = u16::from_le_bytes([payload[pos + 2], payload[pos + 3]]) as usize;
-        pos += 4;
-        if pos + item_len > payload.len() {
-            return None;
-        }
-        if item_type == 0x00B2 {
-            let ucmm = &payload[pos..pos + item_len];
-            if ucmm.len() < 11 {
-                return None;
-            }
-            return Some(ucmm[10]);
-        }
-        pos += item_len;
-    }
-    None
+    extract_cip_request(payload).first().copied()
 }
 
 fn handle_write(
@@ -980,7 +975,7 @@ fn build_read_fragmented_response(
     behavior: &Arc<SimRuntimeBehavior>,
 ) -> Vec<u8> {
     let cip_request = extract_cip_request(payload);
-    let (tag_name, _) = match parse_tag_and_path(&cip_request) {
+    let (tag_name, element_index) = match parse_tag_and_path(&cip_request) {
         Some(value) => value,
         None => {
             return build_cip_error_reply(
@@ -994,6 +989,7 @@ fn build_read_fragmented_response(
     if let Some(status) = behavior.read_failure_status(&tag_name, read_count) {
         return build_cip_error_reply(CIP_REPLY_READ_TAG_FRAGMENTED, status);
     }
+    let requested_count = parse_read_element_count(&cip_request).unwrap_or(1) as usize;
 
     let path_words = cip_request[1] as usize;
     let data_start = 2 + (path_words * 2);
@@ -1008,7 +1004,24 @@ fn build_read_fragmented_response(
     ]) as usize;
 
     let tags_guard = tags.lock().expect("tag lock");
-    let Some((prefix, data)) = tags_guard.get(&tag_name).and_then(structured_reply_parts) else {
+    let parts = match tags_guard.get(&tag_name) {
+        Some(structured @ (TagValue::CustomString { .. } | TagValue::Structure { .. })) => {
+            structured_reply_parts(structured)
+        }
+        // Atomic values and arrays: the same type and data a plain Read Tag with this
+        // element path and count would return, sliced by the fragment offset.
+        Some(value) => {
+            let reply = build_value_response(value.clone(), element_index, requested_count);
+            if reply.len() < 6 || reply[2] != CIP_STATUS_SUCCESS {
+                let mut error = reply;
+                error[0] = CIP_REPLY_READ_TAG_FRAGMENTED;
+                return error;
+            }
+            Some((reply[4..6].to_vec(), reply[6..].to_vec()))
+        }
+        None => None,
+    };
+    let Some((prefix, data)) = parts else {
         return build_cip_error_reply(CIP_REPLY_READ_TAG_FRAGMENTED, CIP_STATUS_PATH_SEGMENT_ERROR);
     };
     // Hardware (CompactLogix 5380 fw 36): the offset counts data bytes only, an offset
@@ -1303,35 +1316,65 @@ fn build_multiple_service_response(
     response
 }
 
-fn extract_cip_request(payload: &[u8]) -> Vec<u8> {
+/// The unconnected data item (`0x00B2`) of a SendRRData payload.
+fn unconnected_data_item(payload: &[u8]) -> Option<&[u8]> {
     if payload.len() < 8 {
-        return Vec::new();
+        return None;
     }
     let item_count = u16::from_le_bytes([payload[6], payload[7]]);
     let mut pos = 8;
     for _ in 0..item_count {
         if pos + 4 > payload.len() {
-            break;
+            return None;
         }
         let item_type = u16::from_le_bytes([payload[pos], payload[pos + 1]]);
         let item_len = u16::from_le_bytes([payload[pos + 2], payload[pos + 3]]) as usize;
         pos += 4;
         if pos + item_len > payload.len() {
-            break;
+            return None;
         }
         if item_type == 0x00B2 {
-            let ucmm = &payload[pos..pos + item_len];
-            if ucmm.len() < 10 {
-                return Vec::new();
-            }
-            let msg_len = u16::from_le_bytes([ucmm[8], ucmm[9]]) as usize;
-            let start = 10;
-            let end = usize::min(start + msg_len, ucmm.len());
-            return ucmm[start..end].to_vec();
+            return Some(&payload[pos..pos + item_len]);
         }
         pos += item_len;
     }
-    Vec::new()
+    None
+}
+
+/// Unconnected Send (`0x52`) addressed to the Connection Manager (class 6, instance 1).
+fn is_unconnected_send(item: &[u8]) -> bool {
+    item.len() >= 10 && item[..6] == [0x52, 0x02, 0x20, 0x06, 0x24, 0x01]
+}
+
+/// Embedded request of an Unconnected Send, and whether it carries a route path.
+fn unconnected_send_parts(item: &[u8]) -> Option<(&[u8], bool)> {
+    if !is_unconnected_send(item) {
+        return None;
+    }
+    let msg_len = u16::from_le_bytes([item[8], item[9]]) as usize;
+    let end = usize::min(10 + msg_len, item.len());
+    let route_size_at = 10 + msg_len + (msg_len % 2);
+    let has_route = item.get(route_size_at).copied().unwrap_or(0) > 0;
+    Some((&item[10..end], has_route))
+}
+
+/// True when the request is an Unconnected Send without a route path.
+fn is_unrouted_unconnected_send(payload: &[u8]) -> bool {
+    unconnected_data_item(payload)
+        .and_then(unconnected_send_parts)
+        .is_some_and(|(_, has_route)| !has_route)
+}
+
+/// The CIP request a SendRRData payload carries: embedded in an Unconnected
+/// Send, or sent directly (the client's no-route fallback).
+fn extract_cip_request(payload: &[u8]) -> Vec<u8> {
+    match unconnected_data_item(payload) {
+        Some(item) => match unconnected_send_parts(item) {
+            Some((embedded, _)) => embedded.to_vec(),
+            None => item.to_vec(),
+        },
+        None => Vec::new(),
+    }
 }
 
 fn build_value_response(

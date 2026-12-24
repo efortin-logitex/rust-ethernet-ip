@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `read_array_range` reads the range with Read Tag Fragmented (`0x52`)
+  addressed at the start element, instead of a one-element type probe followed
+  by eight-element chunks. The element type comes back in every reply and each
+  round trip carries a full reply (492 data bytes on a CompactLogix 5380): a
+  100-element REAL range drops from 14 CIP round trips to 1, measured on
+  hardware. Results and errors for supported element types are unchanged;
+  structure and packed BOOL arrays are still rejected.
+
 ### Fixed
 
 - Fixed `execute_batch` failing every operation of a batch when only some of
@@ -35,6 +45,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it can fail after earlier writes of the batch have already reached the
   controller; the dependent write is then not sent, and it reports that read
   failure as its own result even when the packet it would have shared fails.
+
+- Fixed Read Tag Fragmented requests sent without a route path. A controller
+  that refuses an unrouted Unconnected Send answers `0xD2` status `0x01`; the
+  direct SendRRData retry was skipped for every `0x52` request because its
+  reply shares the `0xD2` service code, so large structure reads failed without
+  a route. A `0x52` request now takes the retry only on status `0x01`; any
+  other error status is the read's own error and is returned without a second
+  send. A Partial Transfer fragment no longer counts as a CIP failure in
+  diagnostics.
 
 - Fixed corrupted data from reads of tags larger than one reply (UDTs and
   custom STRINGs over about 490 bytes). Logix repeats the abbreviated type

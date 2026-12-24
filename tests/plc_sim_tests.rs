@@ -604,6 +604,95 @@ async fn simulated_plc_read_array_range_real() {
 }
 
 #[tokio::test]
+async fn simulated_plc_read_array_range_uses_one_round_trip_when_it_fits() {
+    // The element type comes back in the reply, so no separate type probe is sent,
+    // and 40 data bytes fit in one reply.
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    let before = sim.send_rr_count();
+    let values = client
+        .read_array_range("DINT_ARRAY", 0, 10)
+        .await
+        .expect("read range");
+    let round_trips = sim.send_rr_count() - before;
+
+    assert_eq!(values.len(), 10);
+    assert_eq!(values[9], PlcValue::Dint(100));
+    assert_eq!(round_trips, 1, "CIP round trips for a 10-DINT range");
+}
+
+#[tokio::test]
+async fn simulated_plc_read_array_range_spans_fragments_from_offset_start() {
+    // 150 REALs from index 10 are 600 data bytes: one 492-byte fragment plus one
+    // 108-byte fragment, each repeating the 2-byte REAL type prefix.
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    let before = sim.send_rr_count();
+    let values = client
+        .read_array_range("LARGE_REAL_ARRAY", 10, 150)
+        .await
+        .expect("read range");
+    let round_trips = sim.send_rr_count() - before;
+
+    let expected: Vec<PlcValue> = (10..160)
+        .map(|index| PlcValue::Real(index as f32 * 0.5))
+        .collect();
+    assert_eq!(values, expected);
+    assert_eq!(round_trips, 2, "CIP round trips for a 600-byte range");
+}
+
+#[tokio::test]
+async fn simulated_plc_fragmented_reads_fall_back_without_route_path() {
+    // Without a route path a CompactLogix 5380 refuses the Unconnected Send with
+    // 0xD2 status 0x01, and the client retries the request directly. Read Tag
+    // Fragmented replies share the 0xD2 service code, so only a genuine fragment
+    // (status 0x00 or 0x06) may skip that fallback.
+    let sim = SimulatedPlc::start_with_behavior(SimBehavior {
+        reject_unrouted_unconnected_send: true,
+        ..SimBehavior::default()
+    })
+    .await;
+    let addr = format!("{}", sim.address);
+
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+    let values = client
+        .read_array_range("LARGE_REAL_ARRAY", 10, 150)
+        .await
+        .expect("range read without route path");
+    assert_eq!(values.len(), 150);
+    assert_eq!(values[149], PlcValue::Real(159.0 * 0.5));
+
+    let PlcValue::Udt(udt) = client
+        .read_tag("LARGE_UDT")
+        .await
+        .expect("large UDT read without route path")
+    else {
+        panic!("expected a UDT value");
+    };
+    assert_eq!(udt.data.len(), 2 + 1308);
+}
+
+#[tokio::test]
+async fn fragmented_read_error_without_route_is_sent_once() {
+    // This simulator accepts unrouted Unconnected Sends, so a 0xD2 reply with
+    // an error status is the read's own error, not a refused route.
+    let sim = SimulatedPlc::start().await;
+    let addr = format!("{}", sim.address);
+    let mut client = EipClient::connect(&addr).await.expect("connect");
+
+    let before = sim.send_rr_count();
+    let error = client
+        .read_array_range("NO_SUCH_ARRAY", 0, 4)
+        .await
+        .expect_err("unknown array");
+    assert_eq!(sim.send_rr_count() - before, 1, "{error}");
+}
+
+#[tokio::test]
 async fn batch_stops_after_a_0x1e_packet_when_continue_on_error_is_off() {
     // The simulator answers a packet with a failed service with 0x1E, like a
     // CompactLogix 5380. With continue_on_error off, the packet fails as a

@@ -45,6 +45,9 @@ const READ_TAG_FRAGMENTED_REPLY: u8 = 0xD2;
 const WRITE_TAG_FRAGMENTED_REPLY: u8 = 0xD3;
 const CIP_STATUS_SUCCESS: u8 = 0x00;
 const CIP_STATUS_PARTIAL_TRANSFER: u8 = 0x06;
+/// General status a CompactLogix 5380 returns in a `0xD2` reply when it
+/// refuses an Unconnected Send without a route path.
+const CIP_STATUS_UNCONNECTED_SEND_REFUSED: u8 = 0x01;
 
 #[derive(Debug)]
 struct TagListPage {
@@ -1909,178 +1912,6 @@ impl EipClient {
         Ok(PlcValue::Bool(bool_value))
     }
 
-    /// Helper function to read large arrays in chunks to avoid PLC response size limits
-    ///
-    /// This method uses element addressing to read specific ranges of array elements,
-    /// allowing efficient reading of large arrays without reading from element 0 each time.
-    ///
-    /// Reference: 1756-PM020, Pages 276-315 (Read Tag Fragmented Service), 840-851 (Reading Multiple Array Elements)
-    async fn read_array_in_chunks(
-        &mut self,
-        base_array_name: &str,
-        data_type: u16,
-        start_index: u32,
-        target_element_count: u32,
-    ) -> crate::error::Result<Vec<u8>> {
-        // Determine element size and safe chunk size
-        let element_size = match data_type {
-            0x00C1 => 1, // BOOL
-            0x00C2 => 1, // SINT
-            0x00C3 => 2, // INT
-            0x00C4 => 4, // DINT
-            0x00C5 => 8, // LINT
-            0x00C6 => 1, // USINT
-            0x00C7 => 2, // UINT
-            0x00C8 => 4, // UDINT
-            0x00C9 => 8, // ULINT
-            0x00CA => 4, // REAL
-            0x00CB => 8, // LREAL
-            _ => {
-                return Err(EtherNetIpError::Protocol(format!(
-                    "Unsupported array data type for chunked reading: 0x{:04X}",
-                    data_type
-                )));
-            }
-        };
-
-        // Read in chunks - use 8 elements per chunk for 4-byte types to stay under 38-byte limit
-        // For smaller types, we can read more elements per chunk
-        let elements_per_chunk = match element_size {
-            1 => 30, // 1-byte types: 30 elements = 30 bytes + 8 header = 38 bytes
-            2 => 15, // 2-byte types: 15 elements = 30 bytes + 8 header = 38 bytes
-            4 => 8, // 4-byte types: 8 elements = 32 bytes + 8 header = 40 bytes (may truncate to 38)
-            8 => 4, // 8-byte types: 4 elements = 32 bytes + 8 header = 40 bytes
-            _ => 8,
-        };
-
-        let end_index = start_index
-            .checked_add(target_element_count)
-            .ok_or_else(|| EtherNetIpError::Protocol("Array range overflow".to_string()))?;
-
-        let mut all_data = Vec::new();
-        let mut next_chunk_start = start_index;
-
-        tracing::debug!(
-            "Reading array '{}' in chunks: {} elements per chunk, target: {} elements",
-            base_array_name,
-            elements_per_chunk,
-            target_element_count
-        );
-
-        while next_chunk_start < end_index {
-            // Use element addressing to read specific range starting from next_chunk_start
-            // Reference: 1756-PM020, Pages 840-851 (Reading Multiple Array Elements)
-            let chunk_end = (next_chunk_start + elements_per_chunk as u32).min(end_index);
-            let chunk_size = (chunk_end - next_chunk_start) as u16;
-
-            tracing::trace!(
-                "Reading chunk: elements {} to {} ({} elements) using element addressing",
-                next_chunk_start,
-                chunk_end - 1,
-                chunk_size
-            );
-
-            // Use element addressing to read this specific range
-            // Reference: 1756-PM020, Pages 840-851 (Reading Multiple Array Elements)
-            let response = self
-                .send_cip_request(&self.build_read_array_request(
-                    base_array_name,
-                    next_chunk_start,
-                    chunk_size,
-                ))
-                .await?;
-            let cip_data = self.extract_cip_from_response(&response)?;
-
-            let mut response_bytes = cip_data.as_slice();
-            let response = CipResponse::decode(&mut response_bytes)?;
-            if response.status != 0 {
-                let error_msg = self.get_cip_error_message(response.status);
-                return Err(EtherNetIpError::Protocol(format!(
-                    "CIP Error {} when reading chunk (elements {} to {}): {}",
-                    response.status,
-                    next_chunk_start,
-                    chunk_end - 1,
-                    error_msg
-                )));
-            }
-
-            if response.service != 0xCC {
-                return Err(EtherNetIpError::Protocol(format!(
-                    "Unexpected service reply in chunk: 0x{:02X} (expected 0xCC)",
-                    response.service
-                )));
-            }
-
-            if response.data.len() < 2 {
-                return Err(EtherNetIpError::Protocol(format!(
-                    "Chunk response too short for data type: got {} bytes, expected at least 6",
-                    cip_data.len()
-                )));
-            }
-
-            let chunk_data_type = u16::from_le_bytes([response.data[0], response.data[1]]);
-            if chunk_data_type != data_type {
-                return Err(EtherNetIpError::Protocol(format!(
-                    "Data type mismatch in chunk: expected 0x{:04X}, got 0x{:04X}",
-                    data_type, chunk_data_type
-                )));
-            }
-
-            // Parse response data - with element addressing, response contains the requested range
-            // Reference: 1756-PM020, Page 828-837 (Response format)
-            // A Logix Read Tag reply data body is [data_type u16][data...]; it does
-            // not include an element-count field.
-            let chunk_value_data = &response.data[2..];
-            let chunk_complete_bytes = (chunk_value_data.len() / element_size) * element_size;
-            let chunk_data = &chunk_value_data[..chunk_complete_bytes];
-
-            // With element addressing, the response directly contains the requested range
-            // No need to extract a portion - use all the data we received
-            if !chunk_data.is_empty() {
-                all_data.extend_from_slice(chunk_data);
-                let elements_received = chunk_data.len() / element_size;
-                next_chunk_start += elements_received as u32;
-
-                tracing::trace!(
-                    "Chunk read: {} elements ({} bytes) starting at index {}, total so far: {} elements",
-                    elements_received,
-                    chunk_data.len(),
-                    next_chunk_start - elements_received as u32,
-                    all_data.len() / element_size
-                );
-
-                // Continue reading if we haven't reached our target yet
-                if next_chunk_start >= end_index {
-                    tracing::trace!(
-                        "Reached target element count ({}), stopping chunked read",
-                        target_element_count
-                    );
-                    break;
-                }
-            } else {
-                // No data received, we're done
-                break;
-            }
-        }
-
-        let final_element_count = all_data.len() / element_size;
-        tracing::debug!(
-            "Chunked read complete: {} total elements ({} bytes), target was {} elements",
-            final_element_count,
-            all_data.len(),
-            target_element_count
-        );
-
-        if final_element_count < target_element_count as usize {
-            return Err(EtherNetIpError::Protocol(format!(
-                "Incomplete array read: requested {} elements, received {}",
-                target_element_count, final_element_count
-            )));
-        }
-
-        Ok(all_data)
-    }
-
     fn array_element_size(data_type: u16) -> Option<usize> {
         match data_type {
             0x00C1 => Some(1), // BOOL
@@ -2128,7 +1959,12 @@ impl EipClient {
 
     /// Read a range of elements from a basic-type PLC array.
     ///
-    /// This method reads arrays in chunks under the hood to avoid PLC packet-size limits.
+    /// The range is read with Read Tag Fragmented (`0x52`) addressed at
+    /// `base_array_name[start_index]` with the full element count. Every reply
+    /// carries the element type, so no separate type probe is sent, and each
+    /// round trip returns as much data as the controller fits in one reply
+    /// (492 bytes on a CompactLogix 5380). Ranges longer than `u16::MAX`
+    /// elements are read in consecutive windows.
     /// It supports basic CIP scalar types:
     /// BOOL, SINT, INT, DINT, LINT, USINT, UINT, UDINT, ULINT, REAL, LREAL.
     ///
@@ -2147,27 +1983,21 @@ impl EipClient {
         start_index: u32,
         element_count: u32,
     ) -> crate::error::Result<Vec<PlcValue>> {
-        if element_count == 0 {
-            return Ok(Vec::new());
+        let mut values = Vec::new();
+        let mut next_index = start_index;
+        let mut remaining = element_count;
+
+        while remaining > 0 {
+            let window = u16::try_from(remaining).unwrap_or(u16::MAX);
+            let (data_type, raw) = self
+                .read_array_window_fragmented(base_array_name, next_index, window)
+                .await?;
+            values.extend(self.decode_array_bytes(data_type, &raw)?);
+            remaining -= u32::from(window);
+            next_index = next_index
+                .checked_add(u32::from(window))
+                .ok_or_else(|| EtherNetIpError::Protocol("Array range overflow".to_string()))?;
         }
-
-        let probe_response = self
-            .send_cip_request(&self.build_read_array_request(base_array_name, start_index, 1))
-            .await?;
-        let probe_cip = self.extract_cip_from_response(&probe_response)?;
-        self.check_cip_error(&probe_cip)?;
-
-        if probe_cip.len() < 6 {
-            return Err(EtherNetIpError::Protocol(
-                "Array probe response too short".to_string(),
-            ));
-        }
-
-        let data_type = u16::from_le_bytes([probe_cip[4], probe_cip[5]]);
-        let raw = self
-            .read_array_in_chunks(base_array_name, data_type, start_index, element_count)
-            .await?;
-        let values = self.decode_array_bytes(data_type, &raw)?;
 
         if values.len() != element_count as usize {
             return Err(EtherNetIpError::Protocol(format!(
@@ -2178,6 +2008,75 @@ impl EipClient {
         }
 
         Ok(values)
+    }
+
+    /// Reads `element_count` elements from `base_array_name[start_index]` with
+    /// Read Tag Fragmented, returning the element type and the raw data bytes.
+    ///
+    /// Each reply repeats the 2-byte type prefix and the offset counts data bytes,
+    /// as in [`Self::read_tag_fragmented`]. Structure and packed BOOL arrays are
+    /// rejected on the first reply, before any further transfer.
+    async fn read_array_window_fragmented(
+        &mut self,
+        base_array_name: &str,
+        start_index: u32,
+        element_count: u16,
+    ) -> crate::error::Result<(u16, Vec<u8>)> {
+        let mut offset = 0u32;
+        let mut raw = Vec::new();
+        let mut data_type: Option<u16> = None;
+
+        loop {
+            // Same element-addressed path and count as Read Tag (0x4C), plus the
+            // 4-byte byte offset that Read Tag Fragmented (0x52) appends.
+            let mut request =
+                self.build_read_array_request(base_array_name, start_index, element_count);
+            request[0] = READ_TAG_FRAGMENTED;
+            request.extend_from_slice(&offset.to_le_bytes());
+
+            let response = self.send_cip_request(&request).await?;
+            let cip_data = self.extract_unconnected_data_item(&response)?;
+            let (status, fragment) = self.parse_read_fragmented_response(&cip_data)?;
+            let (prefix, data) = Self::split_fragment_type_prefix(fragment)?;
+            let fragment_type = u16::from_le_bytes([prefix[0], prefix[1]]);
+
+            match data_type {
+                None => {
+                    if Self::array_element_size(fragment_type).is_none() {
+                        return Err(EtherNetIpError::Protocol(format!(
+                            "Unsupported array data type for range reading: 0x{fragment_type:04X}"
+                        )));
+                    }
+                    data_type = Some(fragment_type);
+                }
+                Some(first) if first != fragment_type => {
+                    return Err(EtherNetIpError::Protocol(format!(
+                        "Array range read for '{base_array_name}' changed data type at offset {offset}: 0x{first:04X} then 0x{fragment_type:04X}"
+                    )));
+                }
+                Some(_) => {}
+            }
+
+            if data.is_empty() && status == CIP_STATUS_PARTIAL_TRANSFER {
+                return Err(EtherNetIpError::Protocol(format!(
+                    "Array range read for '{base_array_name}' returned an empty partial fragment at offset {offset}"
+                )));
+            }
+
+            offset = offset
+                .checked_add(data.len() as u32)
+                .ok_or_else(|| EtherNetIpError::Protocol("fragment offset overflow".to_string()))?;
+            raw.extend_from_slice(data);
+
+            if status == CIP_STATUS_SUCCESS {
+                break;
+            }
+        }
+
+        let data_type = data_type.ok_or_else(|| {
+            EtherNetIpError::Protocol("Array range read returned no reply".to_string())
+        })?;
+        Ok((data_type, raw))
     }
 
     /// Writes to a single array element using direct element addressing
@@ -4226,10 +4125,22 @@ impl EipClient {
         };
 
         if let Ok(raw_cip_data) = self.extract_unconnected_data_item(&response_data) {
+            // A Read Tag Fragmented reply shares service code 0xD2 with an
+            // Unconnected Send failure, and a fragment legitimately carries
+            // Partial Transfer (0x06); only that status is a genuine fragment.
+            let is_fragmented_read = cip_request.first().copied() == Some(READ_TAG_FRAGMENTED);
+            let is_fragment_reply = is_fragmented_read
+                && raw_cip_data.get(2).copied() == Some(CIP_STATUS_PARTIAL_TRANSFER);
+            // For a fragmented read, any other error status may be the read's
+            // own failure; only 0x01 (what a CompactLogix 5380 answers to an
+            // unrouted Unconnected Send) means the send itself was refused.
+            let refused_send = !is_fragmented_read
+                || raw_cip_data.get(2).copied() == Some(CIP_STATUS_UNCONNECTED_SEND_REFUSED);
             let use_direct_fallback = raw_cip_data.len() >= 3
                 && raw_cip_data[0] == 0xD2
                 && raw_cip_data[2] != 0x00
-                && cip_request.first().copied() != Some(READ_TAG_FRAGMENTED)
+                && !is_fragment_reply
+                && refused_send
                 && self.route_path_snapshot().is_none();
 
             if use_direct_fallback {
@@ -4251,7 +4162,7 @@ impl EipClient {
                 };
             }
 
-            if raw_cip_data.len() >= 3 && raw_cip_data[2] != 0x00 {
+            if raw_cip_data.len() >= 3 && raw_cip_data[2] != 0x00 && !is_fragment_reply {
                 self.diagnostic_counters
                     .record_cip_failure(diagnostic_operation);
             } else {
